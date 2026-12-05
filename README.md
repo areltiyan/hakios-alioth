@@ -156,6 +156,10 @@ AssistiveTouch and its menu; Control Center with the AssistiveTouch button; Colo
 Auto-Brightness. Invert, Color Filters and Night Shift are done by the display engine's colour correction, as on an
 iPhone, so screenshots do not show their colours: the screen does.
 
+Tap to Wake (Settings > Accessibility > Touch) works as on an iPhone and starts off here: iOS has no proximity
+sensor on this phone yet, so a touch in a pocket would wake it, and the side button does that until the switch is
+turned on. iOS also knows the phone has no Home button: Accessibility shows a Side Button page, as on an iPhone X.
+
 ### Sensors
 
 <p>
@@ -202,7 +206,7 @@ Each item has been checked on the phone.
 | Graphics | The compositor and applications on the Adreno 650 through Mesa (freedreno): OpenGL ES 1, 2 and 3, GLKit, SceneKit, SpriteKit, Core Image; PVRTC textures decoded on the CPU; a GPU address space per process; a hung GPU is reset after about 2 s |
 | Metal | Installed apps get a Metal device (this port's own driver, on the Adreno 650): Map draws with Metal at about 60 fps; SceneKit, SpriteKit, Core Image and Flutter run on it; System Check passes 95 of its 98 Metal tests (the one failure: no Metal plug-in published on the accelerator service, by design) |
 | Modem and GPS | The external Snapdragon X55 modem is booted by the kernel over PCIe (MHI, Sahara, QRTR, QMI). GPS, BeiDou, GLONASS, Galileo and QZSS fixes go into iOS's location services, for every app; with assistance (network time, XTRA orbits, a Wi-Fi position) the first fix comes in 41–63 s. About shows the IMEI; Settings has its Cellular row. The cellular code (a community port, above) is merged, off by default; no SIM in our phone |
-| Input | Touch screen with multitouch, power and volume buttons, vibration |
+| Input | Touch screen with multitouch, power and volume buttons, vibration; Tap to Wake as on an iPhone (off by default here) |
 | Sound | Speakers (CS35L41), microphone (Voice Memos records) |
 | Wi-Fi | Joins the network configured at build time, 5 GHz preferred; networks can also be chosen and switched in Settings > Wi-Fi (scan, password, switch: SunStarJ's work), and a package can be built with no network in it (`wifi_file=0`) |
 | Bluetooth | Discoverable, scan, pairing, Bluetooth audio to speakers and headphones; Bluetooth LE keyboards and mice (pairing, typing, the pointer, their battery level) |
@@ -235,9 +239,10 @@ package manager's bash) and [NFC Reader](https://github.com/xiongnemo/ios-nfc-re
 - **Starting without a computer** (an untethered boot): not yet. The loader would have to start from the phone's own
   boot partition, and the one free for it is the other A/B slot's -- but on this phone a switch of slots also moves
   the boot firmware to the other slot, whose firmware is not installed here.
-- USB disks in the Files app: a disk shows up under Locations as a drive of its own (2026-12-04, `usb_live=1`, started by hand) and "On My iPhone" lists its folders, but a disk's items are not listed: under the reads of Files' extension the drive drops off USB, the blocker now; mounting it by itself when it is plugged in is still to do. Filza browses the disks. Writing to them (`usbmsc_write=1`) not tried.
+- USB disks in the Files app: a disk shows up under Locations as a drive of its own (2026-12-04, `usb_live=1`, started by hand) and "On My iPhone" lists its folders, but a disk's items are not listed: under the reads of Files' extension the drive drops off USB, the blocker now; mounting it by itself when it is plugged in is still to do. Filza browses the disks. Writing to them (`usbmsc_write=1`) not tried. A disk's Location left from an earlier boot is removed at the next start.
 - Cellular with a SIM (calls, SMS, mobile data) on our phone: the code is merged (above), but there is no SIM here to try it. NFC beyond reading cards: card emulation, Apple Pay, NDEF and ISO 15693 in Core NFC. The fingerprint sensor, the proximity sensor.
-- Power: with the screen off the panel sleeps and the GPU is powered off, but the display engine stays powered.
+- Power: with the screen off the panel sleeps and the GPU is powered off, but the display engine stays powered and the
+  cores have no deep idle yet: about 450 mA from the battery with the screen off (2026-12-05), about 10 hours from full.
 
 How each part works, what was measured and what comes next: [docs/alioth/status.md](docs/alioth/status.md).
 The boot-args -- which are on by default, which are in the daily line, and the ones that stay off until given: [docs/alioth/boot-args.md](docs/alioth/boot-args.md).

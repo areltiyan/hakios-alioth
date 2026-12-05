@@ -26,7 +26,7 @@ Redmi K40 / POCO F3（`alioth`，骁龙 870 / SM8250）移植在 2026 年 12 月
 |---|---|---|
 | 显示 | 1080 x 2400、120 Hz 的 DSI 视频面板。iOS 的画面直接交给显示引擎：VIG0 管线在显示保留内存里的两个扫描槽之间翻页，由引擎从 1125 x 2436 缩放（不经过 CPU 复制）。按面板的 TE（8.24 ms）节奏出帧。颜色校正模块（DSPP PCC）实现反转颜色、色彩滤镜和夜览。亮度用 DCS 命令调节。熄屏时用 DCS 命令让面板睡眠，出帧的客户端随之等待。 | 能用 |
 | GPU | 由内核自己启动 Adreno 650：GMU、SMMU 页表、环形缓冲区、来自手机固件的 SQE 微码；370–670 MHz，每 50 ms 按 GPU 的忙碌时间选一档，向 GMU 投票。Mesa 的 freedreno 通过 msm 风格的接口使用它（显存、提交、fence、导入 IOSurface）。每个客户端有自己的 GPU 地址空间：执行某个客户端的命令前先等 GPU 空闲，再把 SMMU 上下文切到它的页表。 | 能用 |
-| 触摸、按键、振动 | FocalTech 触摸控制器，支持多点触摸；PMIC 的电源键和音量键；振动马达 | 能用 |
+| 触摸、按键、振动 | FocalTech 触摸控制器，支持多点触摸；PMIC 的电源键和音量键；振动马达。面板睡眠时触摸按 iOS 的「轻点唤醒」处理（`touch_wake=3`，2026-12-05 起默认）：设置关着什么都不做，开着轻点一下唤醒 | 能用 |
 | 声音 | 启动音频 DSP 并通过 APR 控制；两颗 CS35L41 功放；WCD938x 编解码器的麦克风走 SoundWire | 能用 |
 | Wi-Fi | PCIe 和 MHI 连接高通 Wi-Fi 芯片，加载其固件，Linux 的 ath11k 跑在兼容层上；能连接 WPA2 网络，优先 5 GHz；「设置」通过 iOS 自己的 wifid 扫描、连接、切换网络（SunStarJ） | 能用 |
 | 蓝牙 | 921600 波特率的 UART HCI，加载固件和 NVM；上面是 iOS 自己的 bluetoothd | 能用，包括蓝牙音频 |
@@ -54,6 +54,12 @@ Redmi K40 / POCO F3（`alioth`，骁龙 870 / SM8250）移植在 2026 年 12 月
 - **辅助功能**：系统镜像里带着 iOS 的辅助功能模块，所以辅助触控、粗体文本等都能用；显示相关的颜色设置（反转颜色、色彩滤镜、夜览）通过帧缓冲驱动交给显示引擎的颜色校正，和真 iPhone 一样。
 - **USB 当作 iPhone**：我们的 usbmux 守护进程把电脑的连接转给 lockdownd 和它启动的服务。
 - **Core NFC**：`corenfc_server` 用 nfcd 原来的 Mach 服务名顶替它，用 CoreNFC 自己的 XPC 接口应答 App 的读卡会话，底下走这个移植的 NFC 驱动（默认开启，`corenfc=0` 关闭）。
+- **iOS 读到的设备树**由引导程序生成。2026-12-05 起里面有和 iPhone X 一样的 `/buttons`（home-button-type 2：没有
+  Home 键，用侧边按钮）和带 `ttw-supported` 的 `multi-touch` 节点，所以 MobileGestalt 回答 HomeButtonType 2、
+  DeviceSupportsTapToWake 为是，设置里有「轻点唤醒」和「侧边按钮」页（引导程序参数 `dt_buttons=0`：两个节点都不加）。
+  数据卷保留在存储上时，每次开机都删掉 MobileGestalt 的答案缓存，新引导程序的设备树马上生效。
+- **日志存在手机上**：`logsave` 把完整的控制台日志存在 `/private/var/log/hakios`（需要保留的数据卷）；加上
+  `logsave_rotate=N` 就按 N MB 分段，手机空闲时压成 `.gz`（2026-12-05：一次空闲里压了 21 个旧文件）。
 
 ## 测量数据
 
@@ -72,6 +78,7 @@ Redmi K40 / POCO F3（`alioth`，骁龙 870 / SM8250）移植在 2026 年 12 月
 | 静止时我们驱动线程的唤醒（主屏幕，调制解调器的 GNSS 会话开着） | 发布时的设置约每秒 7,900 次；打开 11 月 22–24 日的轮询类开机参数后约 2,000 次（`idle_set=1` 一次全开，11 月 26 日起默认开：`glink_idle`、`glink_follow`、`wifi_idle`、`sound_idle`、`bt_idle`、`mdm_idle`、`wifi_wq_idle`、`haptic_idle`、`sound_feed_wait`、`net_idle`、`mic_idle`、`torch_idle`；`idle_set=1` 一次按量过的值全部打开），每个线程等自己的事件，不再每几毫秒看一次；Wi-Fi 速度、声音、蓝牙和调制解调器的收发不变 |
 | 静止时全部内核线程的唤醒，加上 11 月 25–26 日的开机参数（11 月 29 日起在日常参数里；Wi-Fi 连上 10 分钟后普查） | 每天用的那行参数（开着 `idle_set=1`）每秒 4,027 次；加 `umi_wifi_irq=2 wifi_idle=50 wifi_mon_ms=100 mdm_irq=1`（Wi-Fi 和调制解调器走中断）2,079 次；再加 `glink_irq=1`（两个 DSP 的门铃中断）1,585 次；再加 `bt_irq=1`（蓝牙 UART 的中断）1,417 次。在这之上分别量过：`gov_idle=100`（CPU 调速 47.8 → 11.1）、`gpugov_idle=1`（GPU 调速 19.6 → 1.2）、`sound_pause=10`（声音喂数据的线程和音频 DSP 的链路 150 → 2）。ping、吞吐量、声音、蓝牙、光线传感器、GNSS 都和以前一样。11 月 29 日精简那一行以后，它们都写进了日常参数（`devices/redmi-k40/boot.args`） |
 | 从电脑启动 | 经 USB 传系统镜像时约 3 分钟；系统镜像装成 DSU 镜像后，引导程序 2.3 秒读进来（2.3 GB，约 960 MB/s） |
+| 熄屏耗电（不插线，锁屏 25 分钟，2026-12-05） | 中位数 447 mA，满电约 10 小时。处理器都在最低频率，但 CPU 调速的小睡（`gov_idle`）一次也没有（每分钟约 2900 次查看里 0 次），各核也从不进入比等待中断更深的空闲（深度空闲见「接下来」） |
 
 ## 已知问题
 
@@ -93,7 +100,7 @@ Redmi K40 / POCO F3（`alioth`，骁龙 870 / SM8250）移植在 2026 年 12 月
 - **在命令流里切换 GPU 地址空间**：现在每次切到另一个 App 的页表都要先等 GPU 空闲，并且持有 GPU 锁；改在命令流里切换
   （CP_SMMU_TABLE_UPDATE）就不用等了。
 - **功耗**：处理器核心的深度空闲状态（PSCI CPU_SUSPEND）已经写好（`cpu_suspend=MASK`，默认关闭），等第一次启动验证；
-  熄屏时仍约 375 mA。
+  2026-12-05 不插线测得熄屏 447 mA。
 - **Wi-Fi**：WPA2 企业网（802.1X、eduroam）已经写好，走 iOS 自己的 eapolclient，正在真实网络上试；镜像里的网络文件现在
   可以写最多四个网络，按顺序尝试。
 - **持久安装**：系统镜像已经装成 Android 的 DSU 镜像放在手机上（12 月 2 日：用 `gsi_tool` 通过管道安装——SELinux 允许

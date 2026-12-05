@@ -28,7 +28,7 @@ The one-click release does all of this from a PC script; development runs do it 
 |---|---|---|
 | Display | DSI video panel 1080 x 2400 at 120 Hz. iOS's frames go straight to the display engine: page flips of pipe VIG0 between two scan-out slots in the display's reserved memory, scaled from 1125 x 2436 by the engine (no CPU copy). Frames are paced on the panel's TE (8.24 ms). The colour correction block (DSPP PCC) does Invert Colors, Color Filters and Night Shift. Brightness by DCS. With the screen off the panel is put to sleep (DCS) and the frame clients wait. | Works |
 | GPU | Adreno 650 brought up by the kernel itself: GMU, SMMU page tables, ring buffer, the SQE microcode from the phone's firmware; 370–670 MHz, chosen every 50 ms from its busy time and voted to the GMU. Mesa's freedreno talks to it through an msm-style interface (buffers, submissions, fences, IOSurface import). Every client has its own GPU address space: before a client's commands the core is let go idle and the SMMU context gets that client's tables. | Works |
-| Touch, keys, haptics | FocalTech touch controller with multitouch; power and volume keys from the PMIC; vibration motor | Works |
+| Touch, keys, haptics | FocalTech touch controller with multitouch; power and volume keys from the PMIC; vibration motor. While the panel sleeps a touch does what iOS's Tap to Wake says (`touch_wake=3`, the default since 2026-12-05): the setting off, nothing; on, a tap wakes the phone | Works |
 | Sound | The audio DSP started and driven over APR; two CS35L41 amplifiers; the WCD938x codec's microphone over SoundWire | Works |
 | Wi-Fi | PCIe and MHI to the Qualcomm Wi-Fi chip, its firmware, Linux's ath11k under a compatibility layer; joins WPA2 networks, prefers 5 GHz; Settings scans, joins and switches networks through iOS's own wifid (SunStarJ) | Works |
 | Bluetooth | HCI over UART at 921600 baud, firmware and NVM loaded; iOS's own bluetoothd on top | Works, including audio |
@@ -59,6 +59,14 @@ The one-click release does all of this from a PC script; development runs do it 
 - **Accessibility**: iOS's accessibility bundles are in the system image, so AssistiveTouch, Bold Text and the rest work; the display's colour settings (Invert, Color Filters, Night Shift) reach the display engine's colour correction through the framebuffer driver, as on an iPhone.
 - **USB as an iPhone**: our usbmux daemon carries the PC's connections to lockdownd and the services it starts.
 - **Core NFC**: `corenfc_server` stands in for iOS's nfcd under its Mach service name and answers apps' tag reader sessions with CoreNFC's own XPC interfaces, over the port's NFC driver (on by default; `corenfc=0` off).
+- **The device tree iOS reads** comes from the loader. Since 2026-12-05 it has an iPhone X's `/buttons`
+  (home-button-type 2: no Home button, the side button) and a `multi-touch` node with `ttw-supported`, so
+  MobileGestalt answers HomeButtonType 2 and DeviceSupportsTapToWake yes, and Settings shows Tap to Wake and a Side
+  Button page (`dt_buttons=0` on the loader's line: neither node). On the kept data volume MobileGestalt's answer
+  cache is removed at every boot, so a newer loader's tree counts at once.
+- **Logs kept on the phone**: `logsave` keeps the whole console in `/private/var/log/hakios` (kept data volume); with
+  `logsave_rotate=N` in segments of N MB, packed to `.gz` while the phone is idle (2026-12-05: 21 older files packed
+  in one idle spell).
 
 ## Measurements
 
@@ -77,6 +85,7 @@ The one-click release does all of this from a PC script; development runs do it 
 | Wakeups of our drivers' threads at rest (home screen, the modem's GNSS session on) | about 7,900 a second as shipped; about 2,000 with the polling boot-args of November 22–24 (`idle_set=1`, on by default since November 26, turns them on: `glink_idle`, `glink_follow`, `wifi_idle`, `sound_idle`, `bt_idle`, `mdm_idle`, `wifi_wq_idle`, `haptic_idle`, `sound_feed_wait`, `net_idle`, `mic_idle`, `torch_idle`; `idle_set=1` turns all of them on at their measured values), each thread waiting for its own event instead of looking every few milliseconds; Wi-Fi throughput, sound, Bluetooth and the modem's traffic the same |
 | All kernel threads' wakeups at rest with the boot-args of November 25–26 (in the daily line since November 29; the census 10 minutes after Wi-Fi joined) | 4,027 a second with the daily line (`idle_set=1` on); 2,079 with `umi_wifi_irq=2 wifi_idle=50 wifi_mon_ms=100 mdm_irq=1` (Wi-Fi and the modem by their interrupts); 1,585 with `glink_irq=1` too (the two DSPs' doorbell interrupt); 1,417 with `bt_irq=1` too (the Bluetooth UART's interrupt). Measured one at a time on top: `gov_idle=100` (the CPU governor 47.8 → 11.1), `gpugov_idle=1` (the GPU governor 19.6 → 1.2), `sound_pause=10` (the sound feeder and the audio DSP's link 150 → 2). Ping, throughput, sound, Bluetooth, the light sensor and GNSS the same. All of them are in the daily line (`devices/redmi-k40/boot.args`) since November 29, after the line was trimmed |
 | Boot from the PC | about 3 minutes with the system image over USB; with it installed as a DSU image the loader reads it in 2.3 s (2.3 GB, about 960 MB/s) |
+| Battery with the screen off (unplugged, locked for 25 minutes, 2026-12-05) | 447 mA median, about 10 hours from full. The cores sit at their lowest speed, but the CPU governor's nap (`gov_idle`) never came (0 of about 2,900 looks a minute) and the cores never go deeper than their idle wait (deep idle: Next) |
 
 ## Known problems
 
@@ -98,7 +107,7 @@ The one-click release does all of this from a PC script; development runs do it 
 - **GPU address spaces switched in the ring**: today each switch to another app's page tables drains the GPU first,
   under the GPU lock; switching them in the command stream (CP_SMMU_TABLE_UPDATE) would take that wait away.
 - **Power**: the cores' deep idle states (PSCI CPU_SUSPEND) are written (`cpu_suspend=MASK`, off) and wait for
-  their first boot; the screen-off draw is still about 375 mA.
+  their first boot; the screen-off draw was 447 mA on 2026-12-05 (unplugged).
 - **Wi-Fi**: WPA2-Enterprise (802.1X, eduroam) is written, through iOS's own eapolclient, and is being tried on a
   real network; the image's network file can now name up to four networks, tried in order.
 - **Persistent install**: the system image is on the phone as an Android DSU image (December 2: installed with
