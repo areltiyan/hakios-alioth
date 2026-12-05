@@ -73,8 +73,20 @@ typedef struct {
 	bool dead;              /* (12-03) it did not answer a reset: left alone until it is unplugged */
 	u8 sense_key, asc;      /* the last REQUEST SENSE's: 0x3a = no medium (an empty card reader) */
 	char product[48];
+	uint64_t born;          /* (usbmsc_quiet) when usb_msc_init took it */
+	uint32_t commands;      /* commands sent to it */
+	bool ever_disk;
 } msc_inst_t;
 #define MSC_INST(dev) ((msc_inst_t *)(dev)->data)
+
+/*
+ * (2026-12-06, PLAN W5; notes/usb-disk-drops-1206.md cause 2: about half the SSD's attaches died 0.03-1.5 s in, with no
+ * traffic beyond ours -- does our attach sequence feed its drop loop?) Boot-arg usbmsc_quiet=1: no command until 2 s after
+ * enumeration (the first ready check comes from the poll), no START STOP UNIT, an attached disk's ready check every 10 s
+ * instead of each second, the GPT's entries in one read (about 7 reads at attach instead of 134), and a device that goes
+ * before it became a disk is said ("went before it was used", with its age and its commands). 0 / absent: as before.
+ */
+static uint32_t msc_quiet;
 
 static uint32_t msc_on, msc_write, msc_looked;
 static thread_t msc_host;               /* the host thread (usb_msc_init runs in it) */
@@ -144,6 +156,7 @@ execute(usbdev_t *dev, bool data_in, const u8 *cb, int cblen, u8 *buf, int bufle
 	if (MSC_INST(dev)->dead) {
 		return MSC_DETACHED;                    /* (no more traffic to a device that stopped answering) */
 	}
+	MSC_INST(dev)->commands++;
 	memset(cbw, 0, sizeof(cbw));
 	OSWriteLittleInt32(cbw, 0, 0x43425355);
 	OSWriteLittleInt32(cbw, 4, ++msc_tag);
@@ -266,8 +279,8 @@ check_ready(usbdev_t *dev, bool wait)
 	if (r != MSC_OK) {
 		return MSC_FAIL;                        /* (an empty card reader: looked at again by the poll) */
 	}
-	for (int i = 0; i < 30; i++) {
-		u8 cb[6] = { 0x1b, 0, 0, 0, 1, 0 };     /* START STOP UNIT: start */
+	for (int i = 0; i < (msc_quiet == 1 ? 0 : 30); i++) {
+		u8 cb[6] = { 0x1b, 0, 0, 0, 1, 0 };     /* START STOP UNIT: start (usbmsc_quiet=1: not sent) */
 
 		if ((r = execute(dev, false, cb, sizeof(cb), NULL, 0, false)) != MSC_FAIL) {
 			break;
@@ -511,6 +524,30 @@ read_partitions(u8 *b)
 		if (size < 128 || size > 512 || count > 128) {
 			return;
 		}
+		/* (usbmsc_quiet=1: the entries in one read when they fit 16 KB -- 128 of 128 bytes do -- instead of a block each) */
+		if (msc_quiet == 1 && (uint64_t)count * size <= 16384 && 16384 % n == 0) {
+			u8 *e = kalloc_data(16384, Z_WAITOK | Z_ZERO);
+			uint32_t blocks = (uint32_t)(((uint64_t)count * size + n - 1) / n);
+
+			if (e != NULL && disk_rw_here(OP_READ, entries_lba, blocks, e) == 0) {
+				for (uint32_t i = 0; i < count && disk.parts < MSC_PARTS; i++) {
+					const u8 *p = e + (uint64_t)i * size;
+					bool unused = true;
+
+					for (int k = 0; k < 16; k++) {
+						unused = unused && p[k] == 0;
+					}
+					if (!unused && OSReadLittleInt64(p, 40) >= OSReadLittleInt64(p, 32)) {
+						add_part(OSReadLittleInt64(p, 32), OSReadLittleInt64(p, 40) - OSReadLittleInt64(p, 32) + 1);
+					}
+				}
+				kfree_data(e, 16384);
+				return;
+			}
+			if (e != NULL) {
+				kfree_data(e, 16384);
+			}
+		}
 		for (uint32_t i = 0; i < count && disk.parts < MSC_PARTS; i++) {
 			uint64_t at = (uint64_t)i * size, lba = entries_lba + at / n;
 			uint64_t first, last;
@@ -572,6 +609,7 @@ disk_attach(usbdev_t *dev)
 	disk.writable = msc_write == 1;
 	disk.dev = dev;                 /* (the host thread: nobody else asks yet -- no nodes) */
 	m->disk = true;
+	m->ever_disk = true;
 	read_partitions(b);
 	lp_say("usbmsc: a disk%s%s: %llu MB (%llu blocks of %u bytes), %u partition(s), %s\n", m->product[0] ? ": " : "",
 	    m->product, (unsigned long long)(disk.blocks * disk.native >> 20), (unsigned long long)disk.blocks, disk.native,
@@ -678,6 +716,13 @@ static void
 usb_msc_destroy(usbdev_t *dev)
 {
 	if (dev->data != NULL) {
+		if (msc_quiet == 1 && !MSC_INST(dev)->ever_disk) {
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - MSC_INST(dev)->born, &ns);
+			lp_say("usbmsc: device %d went before it was used (%llu ms after enumeration, %u commands)\n", dev->address,
+			    (unsigned long long)(ns / NSEC_PER_MSEC), MSC_INST(dev)->commands);
+		}
 		disk_detach(dev);
 		free(dev->data);
 	}
@@ -692,10 +737,11 @@ usb_msc_poll(usbdev_t *dev)
 	bool was = m->ready;
 	int r;
 
-	nanoseconds_to_absolutetime(MSC_POLL_NS, &interval);
 	if (m == NULL) {
 		return;
 	}
+	/* (usbmsc_quiet=1: an attached disk every 10 s, one not yet attached every 2 s) */
+	nanoseconds_to_absolutetime(msc_quiet == 1 ? (m->disk ? 10 : 2) * MSC_POLL_NS : MSC_POLL_NS, &interval);
 	if (m->dead) {
 		/* it stopped answering: its disk goes (usbmount unmounts), then nothing more until it is unplugged */
 		if (m->disk && !slot.busy) {
@@ -740,6 +786,10 @@ usb_msc_init(usbdev_t *dev)
 		msc_looked = 1;
 		PE_parse_boot_argn("usbmsc", &msc_on, sizeof(msc_on));
 		PE_parse_boot_argn("usbmsc_write", &msc_write, sizeof(msc_write));
+		if (PE_parse_boot_argn("usbmsc_quiet", &msc_quiet, sizeof(msc_quiet)) && msc_quiet == 1) {
+			lp_say("usbmsc: usbmsc_quiet=1: 2 s before the first command, no START STOP UNIT, a disk's check every 10 s, "
+			    "the GPT in one read\n");
+		}
 	}
 	if (msc_on != 1) {
 		lp_say("usbmsc: device %d is a mass-storage device; not used (usbmsc=1 uses it)\n", dev->address);
@@ -798,6 +848,10 @@ usb_msc_init(usbdev_t *dev)
 	lp_say("usbmsc: device %d (%s): SCSI over Bulk-Only, %u LUN(s), %s speed\n", dev->address, m->product, m->num_luns,
 	    dev->speed == SUPER_SPEED || dev->speed == SUPER_SPEED_PLUS ? "super" : dev->speed == HIGH_SPEED ? "high" : "full");
 	m->polled_at = mach_absolute_time();
+	m->born = m->polled_at;
+	if (msc_quiet == 1) {
+		return;                         /* (the poll's first check, 2 s from now, attaches it) */
+	}
 	if (check_ready(dev, true) == MSC_OK) {
 		disk_attach(dev);
 	} else if (m->asc == 0x3a) {

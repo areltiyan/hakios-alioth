@@ -512,7 +512,18 @@ struct state {
 	uint8_t         apsd[2];        /* USBIN 0x07..0x08: APSD_STATUS, APSD_RESULT_STATUS */
 	bool            dwc_ok;
 	uint32_t        gctl, gsts, hs_phy, general_cfg, ss_phy;
+	uint8_t         otg_latched;    /* (otg_fast_ms only) DCDC 0x18: INT_LATCHED_STS, read only -- never cleared here */
+	uint8_t         in_latched;     /* (otg_fast_ms only) USBIN 0x18: INT_LATCHED_STS */
 };
+
+/*
+ * (2026-12-06, PLAN W5; notes/usb-disk-drops-1206.md cause 1: the USB SSD's drops may be short VBUS events at the
+ * enclosure that a 250 ms look of level bits misses) Boot-arg otg_fast_ms=N (2..100): while host mode is on, a look
+ * every N ms instead of 250, the boost's and the USB input's latched interrupt status read too (read only: the clear
+ * register is not on the write list, so a latched bit stays and only its first rise shows), and the boost's and the
+ * input's changes said even when the port's changes are only counted. 0 / absent, the default: as before.
+ */
+static uint32_t otg_fast_ms;
 
 static void
 read_state(struct state *s)
@@ -527,6 +538,10 @@ read_state(struct state *s)
 	(void)spmi_read(&dcdc, 0x0b, &s->path, 1);
 	(void)spmi_read(&usbin, 0x10, &s->in_rt, 1);
 	(void)spmi_read(&usbin, 0x07, s->apsd, 2);
+	if (otg_fast_ms != 0) {
+		(void)spmi_read(&dcdc, 0x18, &s->otg_latched, 1);
+		(void)spmi_read(&usbin, 0x18, &s->in_latched, 1);
+	}
 	s->dwc_ok = dwc_readable();
 	if (s->dwc_ok) {
 		s->gctl = rd(dwc + DWC3_GCTL);
@@ -651,6 +666,29 @@ compare(const struct state *was, const struct state *now)
 	bool controller = was->dwc_ok != now->dwc_ok || was->gctl != now->gctl || was->hs_phy != now->hs_phy ||
 	    was->general_cfg != now->general_cfg || was->ss_phy != now->ss_phy || (was->gsts & 1) != (now->gsts & 1);
 
+	if (otg_fast_ms != 0) {
+		bool boost_latched = was->otg_latched != now->otg_latched, input_latched = was->in_latched != now->in_latched;
+
+		if (boost || input || boost_latched || input_latched) {
+			static unsigned fast_told;
+
+			if (fast_told++ < 400) {
+				char why[96];
+
+				snprintf(why, sizeof(why), "otg_fast_ms: latched boost %#04x -> %#04x, input %#04x -> %#04x; ",
+				    was->otg_latched, now->otg_latched, was->in_latched, now->in_latched);
+				if (boost || boost_latched) {
+					say_boost(why, now, true);
+				}
+				if (input || input_latched) {
+					say_input(why, now, true);
+				}
+			}
+			if (!tc && !boost && !input && !controller) {
+				return;
+			}
+		}
+	}
 	if (!tc && !boost && !input && !controller) {
 		return;
 	}
@@ -901,8 +939,17 @@ otg_thread(__unused void *parameter, __unused wait_result_t result)
 			host_started = true;
 		}
 	}
+	if (PE_parse_boot_argn("otg_fast_ms", &otg_fast_ms, sizeof(otg_fast_ms)) && otg_fast_ms != 0) {
+		if (otg_fast_ms < 2 || otg_fast_ms > 100) {
+			say("otg: otg_fast_ms=%u is outside 2..100: not taken\n", otg_fast_ms);
+			otg_fast_ms = 0;
+		} else {
+			say("otg: otg_fast_ms=%u: in host mode a look every %u ms, latched status read, boost/input changes said\n",
+			    otg_fast_ms, otg_fast_ms);
+		}
+	}
 	for (;;) {
-		delay_for_interval(250, NSEC_PER_MSEC);
+		delay_for_interval(otg_fast_ms != 0 && role == ROLE_HOST ? otg_fast_ms : 250, NSEC_PER_MSEC);
 		read_state(&now);
 		polls++;
 		vbus_seen = now.in_rt == 0xff ? -1 : (now.in_rt & 0x10) != 0;

@@ -458,6 +458,45 @@ utmi_as_pipe_clock(bool on)
  * so that one taken over Wi-Fi has it before the next step runs). 12-01 run 204150 (the first otg=3): with only the
  * last two of these steps, at the kernel's start, the phone was reset 34 s in, before any log.
  */
+/*
+ * (2026-12-06, PLAN W5; notes/usb-disk-drops-1206.md cause 3: on the 1:1 adapter 44 of 74 attach tries failed at high-
+ * speed entry -- what a false HS disconnect looks like. No code of ours touches the HS PHY at 0x088e3000; it keeps what
+ * the firmware left. alioth's device tree overrides its tuning 0x6c/0x70/0x74 = e5/fa/2c, and its 3.3 V supply, PM8150
+ * L2, is voted by usb_pd=1 only.) Boot-arg usb_hsphy=N: 1 the PHY's tuning registers said at host mode's start (read
+ * only); 2 that and L2 voted on (3.072 V, high power mode, as usb_pd=1 does). Writing the tuning is not done (whether it
+ * needs the PHY's power-on reset is not known here). 0 / absent, the default: nothing.
+ */
+#define HS_PHY_BASE     0x088e3000UL
+extern int umi_rpmh_pdphy_ldo(void);           /* (umi_rpmh.c: PM8150 L2 on at 3.072 V, high power mode) */
+static uint32_t hsphy_mode;
+
+static void
+hs_phy_look(void)
+{
+	static vm_offset_t phy;
+
+	if (hsphy_mode == 0) {
+		return;
+	}
+	if (phy == 0) {
+		phy = ml_io_map(HS_PHY_BASE, 0x1000);
+	}
+	if (phy == 0) {
+		lp_say("usbhost: usb_hsphy: the HS PHY could not be mapped\n");
+		return;
+	}
+	lp_say("usbhost: usb_hsphy: HS PHY tune 6c %#x 70 %#x 74 %#x 78 %#x (alioth's device tree: e5 fa 2c)\n", rd(phy + 0x6c),
+	    rd(phy + 0x70), rd(phy + 0x74), rd(phy + 0x78));
+	if (hsphy_mode >= 2) {
+		static bool voted;
+
+		if (!voted) {
+			voted = true;
+			lp_say("usbhost: usb_hsphy=2: PM8150 L2 (the HS PHY's 3.3 V) voted on: error %d\n", umi_rpmh_pdphy_ldo());
+		}
+	}
+}
+
 static bool
 switch_to_host(void)
 {
@@ -499,6 +538,7 @@ switch_to_host(void)
 	wr(dwc + QSCRATCH_SS_PHY_CTRL, rd(dwc + QSCRATCH_SS_PHY_CTRL) & ~SS_PHY_PWR_PRESENT);
 	lp_say("usbhost: step 6: the wrapper's VBUS override off (HS_PHY_CTRL %#x, SS_PHY_CTRL %#x); xHCI CAPLENGTH %#x, "
 	    "HCIVERSION %#x\n", rd(dwc + QSCRATCH_HS_PHY_CTRL), rd(dwc + QSCRATCH_SS_PHY_CTRL), rd(dwc) & 0xff, rd(dwc) >> 16);
+	hs_phy_look();
 	return true;
 }
 
@@ -669,6 +709,7 @@ hakios_usbhost_start(bool automatic_roles)
 
 	automatic = automatic_roles;
 	PE_parse_boot_argn("otg_debug", &lp_debugging, sizeof(lp_debugging));
+	PE_parse_boot_argn("usb_hsphy", &hsphy_mode, sizeof(hsphy_mode));
 	PE_parse_boot_argn("otg_poll_us", &poll_us, sizeof(poll_us));
 	poll_us = poll_us < 500 ? 500 : poll_us > 20000 ? 20000 : poll_us;
 	if (!PE_parse_boot_argn("usbfree", &lent, sizeof(lent)) || lent != 1) {
