@@ -338,6 +338,12 @@ hakios_cpufreq_cap(uint32_t domain, int row)
 #define GOV_IDLE_MIN    40
 #define GOV_IDLE_MAX    1000
 #define GOV_IDLE_PCT    30
+/*
+ * (2026-12-06, PLAN W1) boot-arg gov_idle_pct=N (10..90): that threshold instead of GOV_IDLE_PCT. The 12-05 power test
+ * never napped: the busiest core of a group was at 30 % or more on almost every look (notes/wake-sources-1206.md;
+ * cpugov's gov_why lines say which). 80 = nap whenever no group would step up (1.25 x under 100 % of the bottom row).
+ * A load that grows meanwhile is seen at the nap's end, a touch wakes the governor at once. 0 / absent: 30, as before.
+ */
 
 extern volatile bool hakios_gov_napping;       /* hakios.input.c: a touch wakes &hakios_input_at while it is set */
 
@@ -374,7 +380,7 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 	 * how many each group refused and why -- its row not the bottom, a step down pending, its busiest core at
 	 * GOV_IDLE_PCT or more -- the spread of that busiest core's share, and each core's busy share of the minute.)
 	 */
-	uint32_t gov_why = 1, refused = 0, why_row[EPSS_DOMAINS] = { 0 }, why_lower[EPSS_DOMAINS] = { 0 };
+	uint32_t idle_pct = GOV_IDLE_PCT, gov_why = 1, refused = 0, why_row[EPSS_DOMAINS] = { 0 }, why_lower[EPSS_DOMAINS] = { 0 };
 	uint32_t why_busy[EPSS_DOMAINS] = { 0 }, busy_hist[EPSS_DOMAINS][5];
 	uint64_t busy_sum[MAX_CPUS] = { 0 };
 
@@ -403,6 +409,16 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 		    "the next look after %u ms instead of %u, at once when a finger lands\n", GOV_IDLE_PCT, GOV_TOUCH_MS, gov_idle,
 		    GOV_MS);
 		(void)PE_parse_boot_argn("gov_why", &gov_why, sizeof(gov_why));
+		if (PE_parse_boot_argn("gov_idle_pct", &idle_pct, sizeof(idle_pct)) && idle_pct != 0) {
+			if (idle_pct < 10 || idle_pct > 90) {
+				tell("cpugov: gov_idle_pct=%u is outside 10..90: %u as before\n", idle_pct, GOV_IDLE_PCT);
+				idle_pct = GOV_IDLE_PCT;
+			} else {
+				tell("cpugov: gov_idle_pct=%u: a nap while each group's busiest core is under %u%%\n", idle_pct, idle_pct);
+			}
+		} else {
+			idle_pct = GOV_IDLE_PCT;
+		}
 	}
 	for (;;) {
 		uint32_t busy_pct[EPSS_DOMAINS] = { 0 };
@@ -503,7 +519,7 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		nap_next = gov_idle != 0 && !touched;
 		for (uint32_t d = 0; d < EPSS_DOMAINS && nap_next; d++) {
-			if (epss_top[d] >= 0 && (row[d] != 0 || lower_for[d] != 0 || busy_pct[d] >= GOV_IDLE_PCT)) {
+			if (epss_top[d] >= 0 && (row[d] != 0 || lower_for[d] != 0 || busy_pct[d] >= idle_pct)) {
 				nap_next = false;
 			}
 		}
@@ -514,13 +530,13 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 				if (epss_top[d] < 0) {
 					continue;
 				}
-				busy_hist[d][p < 10 ? 0 : p < 20 ? 1 : p < GOV_IDLE_PCT ? 2 : p < 60 ? 3 : 4]++;
+				busy_hist[d][p < 10 ? 0 : p < 30 ? 1 : p < 60 ? 2 : p < 80 ? 3 : 4]++;
 				if (touched || nap_next) {
 					continue;
 				}
 				why_row[d] += row[d] != 0;
 				why_lower[d] += lower_for[d] != 0;
-				why_busy[d] += p >= GOV_IDLE_PCT;
+				why_busy[d] += p >= idle_pct;
 			}
 			refused += !touched && !nap_next;
 		}
@@ -563,9 +579,9 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 					if (epss_top[d] < 0) {
 						continue;
 					}
-					w += snprintf(why + w, sizeof(why) - w, " %s: row %u, step down %u, busy %u (busiest core <10/<20/<%u/"
-					    "<60/more %%: %u/%u/%u/%u/%u);", d == 0 ? "small" : d == 1 ? "big" : "biggest", why_row[d],
-					    why_lower[d], why_busy[d], GOV_IDLE_PCT, busy_hist[d][0], busy_hist[d][1], busy_hist[d][2],
+					w += snprintf(why + w, sizeof(why) - w, " %s: row %u, step down %u, busy>=%u %u (busiest core "
+					    "<10/<30/<60/<80/more %%: %u/%u/%u/%u/%u);", d == 0 ? "small" : d == 1 ? "big" : "biggest", why_row[d],
+					    why_lower[d], idle_pct, why_busy[d], busy_hist[d][0], busy_hist[d][1], busy_hist[d][2],
 					    busy_hist[d][3], busy_hist[d][4]);
 				}
 				tell("%s\n", why);

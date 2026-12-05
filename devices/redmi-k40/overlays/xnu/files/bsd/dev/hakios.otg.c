@@ -63,6 +63,17 @@ static uint32_t level, xhci_wanted = 1;
 static bool auto_roles, quiet;
 static volatile bool leaving;
 static uint64_t polls, changes, failures;
+/*
+ * (12-06, PLAN W1 / notes/wake-sources-1206.md) VBUS from outside as the last look saw it, for hakios.usb.c's
+ * usb_idle_ms: -1 not known (no look yet, or the USB input unread), 0 none (no computer or charger cable), 1 there.
+ */
+static volatile int vbus_seen = -1;
+int hakios_otg_vbus(void);
+int
+hakios_otg_vbus(void)
+{
+	return vbus_seen;
+}
 
 /* every line into the loader's log as well, and to the console while it may be written (not at the run's end) */
 static void say(const char *format, ...) __printflike(1, 2);
@@ -894,6 +905,7 @@ otg_thread(__unused void *parameter, __unused wait_result_t result)
 		delay_for_interval(250, NSEC_PER_MSEC);
 		read_state(&now);
 		polls++;
+		vbus_seen = now.in_rt == 0xff ? -1 : (now.in_rt & 0x10) != 0;
 		compare(&was, &now);
 		if (pmic_ok) {
 			dual_role_step(&now);

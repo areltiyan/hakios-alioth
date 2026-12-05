@@ -115,11 +115,21 @@ keys_read(uint16_t apid, uint16_t address, uint8_t *value)
 	return false;
 }
 
+/*
+ * (2026-12-06, PLAN W1; notes/wake-sources-1206.md: 50 wakes a second at rest, each with two PMIC reads spinning under
+ * the SPMI lock) Boot-arg keys_dark_ms=N (20..100): while the panel sleeps, a look every N ms instead of
+ * UMI_KEY_POLL_MS -- a press of the side button or a volume key lasts longer than that; the wake comes at most N ms
+ * later. 0 / absent, the default: every UMI_KEY_POLL_MS, as before.
+ */
+extern bool alioth_panel_is_asleep(void);       /* (alioth_dsi.c) */
+static uint32_t keys_dark_ms;
+
 static void
 keys_wait(void)
 {
 	uint64_t deadline;
-	clock_interval_to_deadline(UMI_KEY_POLL_MS, NSEC_PER_MSEC, &deadline);
+	clock_interval_to_deadline(keys_dark_ms != 0 && alioth_panel_is_asleep() ? keys_dark_ms : UMI_KEY_POLL_MS,
+	    NSEC_PER_MSEC, &deadline);
 	(void)assert_wait_deadline(&keys_sleep_chan, THREAD_UNINT, deadline);
 	thread_block(THREAD_CONTINUE_NULL);
 }
@@ -195,6 +205,15 @@ umi_keys_init(void)
 		return;
 	}
 	keys_started = true;
+	if (PE_parse_boot_argn("keys_dark_ms", &keys_dark_ms, sizeof(keys_dark_ms)) && keys_dark_ms != 0) {
+		if (keys_dark_ms < 20 || keys_dark_ms > 100) {
+			hakios_tl("UMI keys: keys_dark_ms=%u is outside 20..100: not taken\n", keys_dark_ms);
+			keys_dark_ms = 0;
+		} else {
+			hakios_tl("UMI keys: keys_dark_ms=%u: a look every %u ms while the panel sleeps (else %u)\n", keys_dark_ms,
+			    keys_dark_ms, UMI_KEY_POLL_MS);
+		}
+	}
 	arb_core = ml_io_map(UMI_ARB_CORE_PA, 0x2000);
 	arb_cnfg = ml_io_map(UMI_ARB_CNFG_PA, 0x1000);
 	arb_observer = ml_io_map(UMI_ARB_OBSERVER_PA, 0x10000);

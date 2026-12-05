@@ -375,6 +375,7 @@ struct hakios_usb_note {
 extern int hakios_usbmux_publish(void);
 extern void hakios_usbmux_host(bool connected);
 extern void thread_set_thread_name(thread_t thread, const char *name);
+extern int hakios_otg_vbus(void);              /* hakios.otg.c: -1 not known, 0 no VBUS from outside, 1 VBUS */
 static volatile bool usb_taken;         /* /dev/hakios-usb is there, the thread runs */
 /*
  * (2026-12-01, usb=2/3 with host mode: hakios.otg.c) The device side stopped while the port is a host's: the thread
@@ -637,6 +638,24 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 	uint32_t bounce_at = 0, bounce_every = 60, bounces = 0;
 	PE_parse_boot_argn("usb_bounce", &bounce_at, sizeof(bounce_at));
 	PE_parse_boot_argn("usb_bounce_every", &bounce_every, sizeof(bounce_every));
+	/*
+	 * (12-06, PLAN W1; notes/wake-sources-1206.md: this loop is the kernel's busiest waker at rest, ~1000 a second, and
+	 * looks every POLL_US whether a cable is in or not) Boot-arg usb_idle_ms=N (5..200): while the PMIC sees no VBUS from
+	 * outside (no computer's cable: hakios.otg.c's 250 ms look), the controller is looked at every N ms instead; VBUS
+	 * back -> every POLL_US again within 250 ms + N ms, before a computer's enumeration needs an answer. VBUS not known
+	 * (no otg look): as before. 0 / absent, the default: as before.
+	 */
+	uint32_t idle_ms = 0;
+	int idle_said = -2;
+	if (PE_parse_boot_argn("usb_idle_ms", &idle_ms, sizeof(idle_ms)) && idle_ms != 0) {
+		if (idle_ms < 5 || idle_ms > 200) {
+			say("usb: usb_idle_ms=%u is outside 5..200: not taken\n", idle_ms);
+			idle_ms = 0;
+		} else {
+			say("usb: usb_idle_ms=%u: with no VBUS from outside the controller is looked at every %u ms (else every %u us)\n",
+			    idle_ms, idle_ms, POLL_US);
+		}
+	}
 	while (!usb_stopping) {
 		bool readable = false, writable, restarted = false, bounce = false;
 		uint8_t buf[2048];
@@ -760,7 +779,22 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 			selwakeup(&usb_wsel);
 		}
 		lck_mtx_unlock(&usb_lock);
-		delay(POLL_US);
+		if (idle_ms != 0) {
+			int vbus = hakios_otg_vbus(), state = vbus == 0 ? 0 : 1;
+			static unsigned idle_told;
+
+			/* (said at each change, the first time only if it is "none"; 200 lines at most) */
+			if (state != idle_said) {
+				if ((idle_said != -2 || state == 0) && idle_told++ < 200) {
+					say("usb: %s: the controller looked at every %s\n", state == 0 ? "no VBUS from outside" :
+					    "VBUS from outside (or not known)", state == 0 ? "usb_idle_ms" : "POLL_US");
+				}
+				idle_said = state;
+			}
+			delay(state == 0 && !readable ? idle_ms * 1000 : POLL_US);
+		} else {
+			delay(POLL_US);
+		}
 	}
 	thread_terminate(current_thread());
 }
