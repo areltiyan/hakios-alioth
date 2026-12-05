@@ -6,6 +6,10 @@
  * status words, not a card's data. Its embedded Info.plist (corenfc_probe-Info.plist) carries the identifiers.
  *
  *   corenfc_probe [SECONDS]     (default 30)
+ *   corenfc_probe ndef [SECONDS]      (12-06, corenfc_ndef=1) NFCNDEFReaderSession, invalidateAfterFirstRead: the
+ *                                     messages' records -- TNF, type / id / payload lengths, never their bytes; the
+ *                                     session then ends with 204 (first NDEF tag read), as on an iPhone
+ *   corenfc_probe ndeftags [SECONDS]  the same with readerSession:didDetectTags: -- connect, queryNDEFStatus, readNDEF
  */
 #import <CoreNFC/CoreNFC.h>
 #import <Foundation/Foundation.h>
@@ -100,18 +104,110 @@ static NSDate *finished_at;
 
 @end
 
+/* (12-06) NDEF reader sessions: lengths only */
+static void
+print_message(NFCNDEFMessage *m)
+{
+	printf("probe: a message, %lu record(s), %u bytes\n", (unsigned long)m.records.count, (unsigned)m.length);
+	for (NFCNDEFPayload *p in m.records) {
+		printf("probe:   record: TNF %u, type %lu bytes, id %lu bytes, payload %lu bytes\n", (unsigned)p.typeNameFormat,
+		    (unsigned long)p.type.length, (unsigned long)p.identifier.length, (unsigned long)p.payload.length);
+	}
+	fflush(stdout);
+}
+
+@interface NdefProbe : NSObject <NFCNDEFReaderSessionDelegate>
+@property (nonatomic) BOOL tags;
+@end
+
+@implementation NdefProbe
+
+/* (Core NFC picks the session's kind by whether the delegate has readerSession:didDetectTags: -- "ndef" says it has not) */
+- (BOOL)respondsToSelector:(SEL)selector
+{
+	if (selector == @selector(readerSession:didDetectTags:) && !self.tags) {
+		return NO;
+	}
+	return [super respondsToSelector:selector];
+}
+
+- (void)readerSessionDidBecomeActive:(NFCNDEFReaderSession *)session
+{
+	printf("probe: NDEF session active\n");
+	fflush(stdout);
+}
+
+- (void)readerSession:(NFCNDEFReaderSession *)session didInvalidateWithError:(NSError *)error
+{
+	printf("probe: NDEF session invalidated: %s (%ld)%s\n", error.localizedDescription.UTF8String, (long)error.code,
+	    error.code == NFCReaderSessionInvalidationErrorFirstNDEFTagRead ? " -- PASS (first NDEF tag read)" : "");
+	fflush(stdout);
+	done = 1;
+}
+
+- (void)readerSession:(NFCNDEFReaderSession *)session didDetectNDEFs:(NSArray<NFCNDEFMessage *> *)messages
+{
+	printf("probe: %lu NDEF message(s)\n", (unsigned long)messages.count);
+	for (NFCNDEFMessage *m in messages) {
+		print_message(m);
+	}
+}
+
+- (void)readerSession:(NFCNDEFReaderSession *)session didDetectTags:(NSArray<__kindof id<NFCNDEFTag>> *)tags
+{
+	id<NFCNDEFTag> tag = tags.firstObject;
+
+	printf("probe: %lu NDEF tag(s)\n", (unsigned long)tags.count);
+	fflush(stdout);
+	[session connectToTag:tag completionHandler:^(NSError *error) {
+		if (error != nil) {
+			printf("probe: connect: %s\n", error.localizedDescription.UTF8String);
+			finished = 1;
+			[session invalidateSession];
+			return;
+		}
+		[tag queryNDEFStatusWithCompletionHandler:^(NFCNDEFStatus status, NSUInteger capacity, NSError *e) {
+			printf("probe: NDEF status %lu (1 not supported, 2 read/write, 3 read only), capacity %lu%s\n",
+			    (unsigned long)status, (unsigned long)capacity, e ? " (an error)" : "");
+			fflush(stdout);
+			[tag readNDEFWithCompletionHandler:^(NFCNDEFMessage *m, NSError *e2) {
+				if (m != nil) {
+					print_message(m);
+				}
+				printf("probe: readNDEF: %s\n", m ? "PASS" : e2 ? e2.localizedDescription.UTF8String : "nothing");
+				fflush(stdout);
+				finished = 1;
+				[session invalidateSession];
+			}];
+		}];
+	}];
+}
+
+@end
+
 int
 main(int argc, char **argv)
 {
 	@autoreleasepool {
-		int seconds = argc > 1 ? atoi(argv[1]) : 30;
+		BOOL ndef = argc > 1 && (strcmp(argv[1], "ndef") == 0 || strcmp(argv[1], "ndeftags") == 0);
+		int seconds = argc > (ndef ? 2 : 1) ? atoi(argv[ndef ? 2 : 1]) : 30;
 		Probe *probe = [Probe new];
+		NdefProbe *ndef_probe = [NdefProbe new];
+		NFCReaderSession *session;
 
-		printf("probe: NFCTagReaderSession.readingAvailable = %d\n", NFCTagReaderSession.readingAvailable);
-		fflush(stdout);
-		NFCTagReaderSession *session = [[NFCTagReaderSession alloc]
-		    initWithPollingOption:NFCPollingISO14443 | NFCPollingISO18092 delegate:probe
-		    queue:dispatch_get_main_queue()];
+		if (ndef) {
+			printf("probe: NFCNDEFReaderSession.readingAvailable = %d\n", NFCNDEFReaderSession.readingAvailable);
+			fflush(stdout);
+			ndef_probe.tags = strcmp(argv[1], "ndeftags") == 0;
+			session = [[NFCNDEFReaderSession alloc] initWithDelegate:ndef_probe queue:dispatch_get_main_queue()
+			    invalidateAfterFirstRead:!ndef_probe.tags];
+		} else {
+			printf("probe: NFCTagReaderSession.readingAvailable = %d\n", NFCTagReaderSession.readingAvailable);
+			fflush(stdout);
+			session = [[NFCTagReaderSession alloc]
+			    initWithPollingOption:NFCPollingISO14443 | NFCPollingISO18092 delegate:probe
+			    queue:dispatch_get_main_queue()];
+		}
 		session.alertMessage = @"Hold a card to the back of the phone";
 		[session beginSession];
 		NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];

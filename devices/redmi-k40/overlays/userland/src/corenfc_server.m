@@ -19,6 +19,14 @@
  *                                disconnect / stop / restart polling, endSession: (the field off, the device closed)
  *   anything else                an error reply (NDEF sessions, ISO 15693, VAS, writing: not yet)
  *
+ * (2026-12-06, PLAN W4; work/notes/corenfc-ndef-1206.md) Boot-arg corenfc_ndef=1, off by default until a tag has been
+ * read on the phone: NFCNDEFReaderSession served -- startPollingForNDEFMessages: polls ISO-DEP A/B, FeliCa and Type 2
+ * tags, reads a tag's NDEF message (Type 2: CC + TLVs; Type 4: the NDEF application's CC and NDEF files; Type 3:
+ * system 12FC's attribute block and data blocks -- src/ndef.c) and hands it over as nfcd does
+ * (didDetectNDEFMessages:fromTags:connectedTagIndex:updateUICallback: with libnfshared's NFNdefMessageInternal and a
+ * UID-only NFTagInternal carrying the NDEF fields; tags without a message are not told); ndefRead / checkNdefSupport
+ * answer from the tag (read only: status 3); tag sessions get Type 2 tags too (NFCMiFareTag, Ultralight).
+ *
  * The reply blocks are called with the types CoreNFC's interface gives them; each block's own signature
  * (_Block_signature) is checked against what this file passes, and a mismatch is logged and not called.
  * Read only: what an application sends is passed to the card as it is -- the same as on an iPhone, where an app's
@@ -44,6 +52,7 @@
 #include <unistd.h>
 
 #include "hakios.nfc.h"
+#include "ndef.h"
 
 extern const char *_Block_signature(void *block);
 extern int proc_pidpath(int pid, void *buffer, uint32_t size);
@@ -53,6 +62,8 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t size);
 - (void)didStartSession:(NSError *)error;
 - (void)didDetectTags:(NSArray *)tags connectedTagIndex:(unsigned long long)index;
 - (void)didUIControllerInvalidate:(NSError *)error;
+- (void)didDetectNDEFMessages:(NSArray *)messages fromTags:(NSArray *)tags connectedTagIndex:(unsigned long long)index
+    updateUICallback:(void (^)(long long))callback;
 @end
 
 /* CoreNFC's interface classes answer +interface with their NSXPCInterface */
@@ -157,22 +168,30 @@ crash_record_on(void)
    "CoreNFC 可以默认打开了"). kern.bootargs is the line as given, without the kernel's k40_defaults: a userland
    program keeps its own default, as inject / eagl / alioth_metal do. */
 static BOOL
-boot_arg_on(void)
+boot_word(const char *word)
 {
 	char args[2048];
 	size_t n = sizeof(args) - 1;
 
 	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) != 0) {
-		return YES;
+		return NO;
 	}
 	args[n] = 0;
 	for (char *t = strtok(args, " "); t != NULL; t = strtok(NULL, " ")) {
-		if (strcmp(t, "corenfc=0") == 0) {
-			return NO;
+		if (strcmp(t, word) == 0) {
+			return YES;
 		}
 	}
-	return YES;
+	return NO;
 }
+
+static BOOL
+boot_arg_on(void)
+{
+	return !boot_word("corenfc=0");
+}
+
+static BOOL ndef_on;                    /* corenfc_ndef=1 (see the top) */
 
 /* whether a reply block takes what this file passes: "v" then the block, then the arguments' types in order */
 static BOOL
@@ -302,6 +321,291 @@ exchange(const void *bytes, size_t length, uint32_t *status)
 	return [NSData dataWithBytes:x.answer length:x.answer_length];
 }
 
+/* ---- NDEF on a tag (corenfc_ndef=1; src/ndef.c; work/notes/corenfc-ndef-1206.md section 2). On nfc_queue. Each reader
+   gives the message's bytes (nil if none), Core NFC's status (1 not NDEF, 3 NDEF -- read only here: writes are not
+   served) and the capacity; *empty: NDEF formatted, no message. Lengths only in the log. ------------------------------- */
+
+#define NDEF_MAX        8192            /* the most of a message read (NTAG216: 868 bytes; Type 4 files can be larger) */
+
+static NSData *
+ndef_read_t2t(long long *status, unsigned long long *capacity, BOOL *empty)
+{
+	static const uint8_t read_cc[2] = { 0x30, 0x03 };
+	NSData *a = exchange(read_cc, sizeof(read_cc), NULL);
+	size_t bytes = 0, off = 0, msg_len = 0, need = 0;
+	bool readable = false, writable = false;
+
+	if (a.length < 16 || ndef_t2t_cc(a.bytes, &bytes, &readable, &writable) != NDEF_OK || !readable || bytes < 4) {
+		return nil;
+	}
+	if (bytes > NDEF_MAX) {
+		bytes = NDEF_MAX;
+	}
+	*status = 3;
+	*capacity = bytes > 256 ? bytes - 4 : bytes - 2;
+	/* (READ 03 gave pages 3-6: the data area's first 12 bytes; then 16 bytes a READ from page 7 on) */
+	NSMutableData *area = [NSMutableData dataWithBytes:(const uint8_t *)a.bytes + 4 length:12];
+
+	for (unsigned page = 7, reads = 0; reads < NDEF_MAX / 16; reads++) {
+		int r = ndef_t2t_find(area.bytes, MIN(area.length, bytes), &off, &msg_len, &need);
+
+		if (r == NDEF_OK) {
+			if (msg_len == 0) {
+				*empty = YES;
+				return nil;
+			}
+			return [area subdataWithRange:NSMakeRange(off, msg_len)];
+		}
+		if (r == NDEF_NONE) {
+			*empty = YES;           /* formatted (a CC), no NDEF TLV before the terminator */
+			return nil;
+		}
+		if (r != NDEF_SHORT || need > bytes || page > 255) {
+			*status = 1;
+			return nil;
+		}
+		uint8_t read[2] = { 0x30, (uint8_t)page };
+		NSData *more = exchange(read, sizeof(read), NULL);
+
+		if (more.length < 16) {
+			*status = 1;
+			return nil;
+		}
+		[area appendBytes:more.bytes length:16];
+		page += 4;
+	}
+	*status = 1;
+	return nil;
+}
+
+/* one APDU; its data in *data, SW1 SW2 returned (0 if no answer) */
+static uint16_t
+apdu(const uint8_t *command, size_t length, NSData **data)
+{
+	NSData *a = exchange(command, length, NULL);
+
+	if (data != NULL) {
+		*data = nil;
+	}
+	if (a.length < 2) {
+		return 0;
+	}
+	const uint8_t *b = a.bytes;
+
+	if (data != NULL) {
+		*data = [a subdataWithRange:NSMakeRange(0, a.length - 2)];
+	}
+	return (uint16_t)(b[a.length - 2] << 8 | b[a.length - 1]);
+}
+
+static NSData *
+ndef_read_t4t(long long *status, unsigned long long *capacity, BOOL *empty)
+{
+	static const uint8_t select_v2[] = { 0x00, 0xa4, 0x04, 0x00, 0x07, 0xd2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01, 0x00 };
+	static const uint8_t select_v1[] = { 0x00, 0xa4, 0x04, 0x00, 0x07, 0xd2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x00 };
+	uint8_t p2;
+	NSData *d = nil;
+	struct ndef_t4t_cc cc;
+	uint32_t msg_len = 0;
+
+	if (apdu(select_v2, sizeof(select_v2), NULL) == 0x9000) {
+		p2 = 0x0c;
+	} else if (apdu(select_v1, sizeof(select_v1), NULL) == 0x9000) {
+		p2 = 0x00;                      /* (mapping 1.0) */
+	} else {
+		return nil;                     /* not an NDEF card (a bank card answers 6A 82) */
+	}
+	uint8_t select_cc[] = { 0x00, 0xa4, 0x00, p2, 0x02, 0xe1, 0x03 };
+	static const uint8_t read_cc[] = { 0x00, 0xb0, 0x00, 0x00, 0x0f };
+
+	if (apdu(select_cc, sizeof(select_cc), NULL) != 0x9000 || apdu(read_cc, sizeof(read_cc), &d) != 0x9000 || d.length < 15) {
+		return nil;
+	}
+	/* (mapping 3.0: CCLEN 17, the extended NDEF file control TLV) */
+	if (((const uint8_t *)d.bytes)[1] > 15) {
+		uint8_t read_all[] = { 0x00, 0xb0, 0x00, 0x00, ((const uint8_t *)d.bytes)[1] };
+
+		if (apdu(read_all, sizeof(read_all), &d) != 0x9000) {
+			return nil;
+		}
+	}
+	if (ndef_t4t_cc(d.bytes, d.length, &cc) != NDEF_OK || !cc.readable) {
+		return nil;
+	}
+	uint8_t select_file[] = { 0x00, 0xa4, 0x00, p2, 0x02, (uint8_t)(cc.file_id >> 8), (uint8_t)cc.file_id };
+	uint8_t read_len[] = { 0x00, 0xb0, 0x00, 0x00, (uint8_t)(cc.extended ? 4 : 2) };
+
+	if (apdu(select_file, sizeof(select_file), NULL) != 0x9000 || apdu(read_len, sizeof(read_len), &d) != 0x9000) {
+		return nil;
+	}
+	*status = 3;
+	*capacity = cc.max_size - (cc.extended ? 4 : 2);
+	int r = ndef_t4t_nlen(d.bytes, d.length, cc.extended, cc.max_size, &msg_len);
+
+	if (r == NDEF_EMPTY) {
+		*empty = YES;
+		return nil;
+	}
+	if (r != NDEF_OK || msg_len > NDEF_MAX) {
+		*status = r == NDEF_OK ? 3 : 1;
+		return nil;
+	}
+	NSMutableData *msg = [NSMutableData dataWithCapacity:msg_len];
+	unsigned chunk = MIN(cc.mle, 0xf0u), offset = cc.extended ? 4 : 2;
+
+	while (msg.length < msg_len) {
+		unsigned want = MIN(chunk, msg_len - (unsigned)msg.length);
+		uint8_t read[] = { 0x00, 0xb0, (uint8_t)(offset >> 8), (uint8_t)offset, (uint8_t)want };
+
+		if (offset > 0x7fff || apdu(read, sizeof(read), &d) != 0x9000 || d.length == 0) {
+			*status = 1;            /* (offsets past 0x7FFF need READ BINARY B1: not done) */
+			return nil;
+		}
+		[msg appendData:[d subdataWithRange:NSMakeRange(0, MIN(d.length, (NSUInteger)want))]];
+		offset += (unsigned)MIN(d.length, (NSUInteger)want);
+	}
+	return msg;
+}
+
+static NSData *
+ndef_read_t3t(const struct hakios_nfc_card *c, long long *status, unsigned long long *capacity, BOOL *empty)
+{
+	uint8_t request[9] = { 0x0c };
+	struct ndef_t3t_attr attr;
+	NSData *a;
+
+	/* NDEF lives in system 12FC: as system 0 here (FeliCa Lite-S); a card that has it further down is not read */
+	memcpy(request + 1, c->id, 8);
+	a = exchange(request, sizeof(request), NULL);           /* Request System Code: 0D IDm n codes... */
+	if (a.length < 12 || ((const uint8_t *)a.bytes)[0] != 0x0d || ((const uint8_t *)a.bytes)[10] != 0x12 ||
+	    ((const uint8_t *)a.bytes)[11] != 0xfc) {
+		return nil;
+	}
+	uint8_t read0[16] = { 0x06 };
+
+	memcpy(read0 + 1, c->id, 8);
+	memcpy(read0 + 9, (const uint8_t[]){ 0x01, 0x0b, 0x00, 0x01, 0x80, 0x00 }, 6);   /* service 000B, block 0 */
+	a = exchange(read0, 15, NULL);
+	if (a.length < 12 + 16 || ((const uint8_t *)a.bytes)[0] != 0x07 || ((const uint8_t *)a.bytes)[9] != 0 ||
+	    ndef_t3t_attr((const uint8_t *)a.bytes + 12, &attr) != NDEF_OK || attr.writing) {
+		return nil;
+	}
+	*status = 3;
+	*capacity = (unsigned long long)attr.nmaxb * 16;
+	if (attr.ln == 0) {
+		*empty = YES;
+		return nil;
+	}
+	if (attr.ln > NDEF_MAX) {
+		*status = 1;
+		return nil;
+	}
+	NSMutableData *msg = [NSMutableData dataWithCapacity:attr.ln];
+	unsigned blocks = (attr.ln + 15) / 16, per = MIN(attr.nbr, 4u);
+
+	for (unsigned b = 1; b <= blocks; b += per) {
+		unsigned k = MIN(per, blocks - b + 1), n = 0;
+		uint8_t cmd[13 + 3 * 4] = { 0x06 };
+
+		memcpy(cmd + 1, c->id, 8);
+		cmd[9] = 0x01, cmd[10] = 0x0b, cmd[11] = 0x00, cmd[12] = (uint8_t)k;
+		n = 13;
+		for (unsigned i = 0; i < k; i++) {
+			unsigned blk = b + i;
+
+			if (blk <= 0xff) {
+				cmd[n++] = 0x80, cmd[n++] = (uint8_t)blk;
+			} else {
+				cmd[n++] = 0x00, cmd[n++] = (uint8_t)blk, cmd[n++] = (uint8_t)(blk >> 8);
+			}
+		}
+		a = exchange(cmd, n, NULL);
+		if (a.length < 12 + 16 * k || ((const uint8_t *)a.bytes)[0] != 0x07 || ((const uint8_t *)a.bytes)[9] != 0) {
+			*status = 1;
+			return nil;
+		}
+		[msg appendBytes:(const uint8_t *)a.bytes + 12 length:16 * k];
+	}
+	return [msg subdataWithRange:NSMakeRange(0, attr.ln)];
+}
+
+/* the activated card's NDEF message (nil if none), by its technology; the bytes are checked with ndef_parse */
+static NSData *
+ndef_read(const struct hakios_nfc_card *c, long long *status, unsigned long long *capacity, BOOL *empty)
+{
+	NSData *m = nil;
+
+	*status = 1, *capacity = 0, *empty = NO;
+	if (c->tech == HAKIOS_NFC_T2T) {
+		m = ndef_read_t2t(status, capacity, empty);
+	} else if (c->tech == HAKIOS_NFC_ISO_DEP_A || c->tech == HAKIOS_NFC_ISO_DEP_B) {
+		m = ndef_read_t4t(status, capacity, empty);
+	} else if (c->tech == HAKIOS_NFC_FELICA) {
+		m = ndef_read_t3t(c, status, capacity, empty);
+	}
+	if (m != nil) {
+		static struct ndef_record records[64];
+		int n = ndef_parse(m.bytes, m.length, records, 64);
+
+		if (n <= 0) {
+			say("NDEF: a %lu-byte message that does not parse (%d): not used", (unsigned long)m.length, n);
+			*status = 1;
+			return nil;
+		}
+		say("NDEF: a message of %lu bytes, %d record(s)", (unsigned long)m.length, n);
+	} else {
+		say("NDEF: %s (status %lld, capacity %llu)", *empty ? "formatted, no message" : *status == 3 ? "unreadable" :
+		    "not an NDEF tag", *status, *capacity);
+	}
+	return m;
+}
+
+/* libnfshared's NFNdefMessageInternal from a message's bytes (Apple's own record splitter, as nfcd) */
+static id
+ndef_message(NSData *bytes)
+{
+	Class M = NSClassFromString(@"NFNdefMessageInternal");
+	id message = nil;
+
+	if (M == nil || bytes.length == 0) {
+		return nil;
+	}
+	@try {
+		message = ((id (*)(id, SEL, const void *, unsigned long))objc_msgSend)([M alloc],
+		    sel_registerName("initWithBytes:length:"), bytes.bytes, (unsigned long)bytes.length);
+		NSArray *records = [message valueForKey:@"records"];
+
+		say("NDEF: NFNdefMessageInternal with %lu record(s)", (unsigned long)records.count);
+		if (records.count == 0) {
+			message = nil;
+		}
+	} @catch (NSException *e) {
+		say("NFNdefMessageInternal: %s", e.reason.UTF8String);
+		message = nil;
+	}
+	return message;
+}
+
+/* whether the activated card still answers (the wait for its removal between two reads) */
+static BOOL
+card_present(const struct hakios_nfc_card *c)
+{
+	if (c->tech == HAKIOS_NFC_T2T) {
+		static const uint8_t read0[2] = { 0x30, 0x00 };
+
+		return exchange(read0, sizeof(read0), NULL) != nil;
+	}
+	if (c->tech == HAKIOS_NFC_FELICA) {
+		uint8_t request[9] = { 0x04 };                  /* Request Response */
+
+		memcpy(request + 1, c->id, 8);
+		return exchange(request, sizeof(request), NULL) != nil;
+	}
+	static const uint8_t select_v2[] = { 0x00, 0xa4, 0x04, 0x00, 0x07, 0xd2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01, 0x00 };
+
+	return exchange(select_v2, sizeof(select_v2), NULL) != nil;    /* (any answer, 6A 82 too: still there) */
+}
+
 /* ---- a reader session ---------------------------------------------------------------------------------------- */
 
 @interface CNSession : NSObject
@@ -310,6 +614,10 @@ exchange(const void *bytes, size_t length, uint32_t *status)
 @property (strong, nonatomic) id tag;                   /* the activated card, as an NFTagInternal */
 @property (nonatomic) uint32_t tech;
 @property (atomic) BOOL polling, ended;
+/* (corenfc_ndef=1) an NDEF reader session: its sessionConfig (0x40 stop after the first read, 0x10 the app wants tags) */
+@property (nonatomic) BOOL ndefSession;
+@property (nonatomic) unsigned long long ndefConfig;
+@property (nonatomic) struct hakios_nfc_card card;      /* the activated card, as the driver gave it */
 @end
 
 static NSData *
@@ -352,7 +660,18 @@ historical_bytes(const struct hakios_nfc_card *c)
 	NSData *uid = [NSData dataWithBytes:c->id length:c->id_length <= 10 ? c->id_length : 10];
 
 	@try {
-		if (c->tech == HAKIOS_NFC_FELICA) {
+		if (c->tech == HAKIOS_NFC_T2T) {
+			/* (corenfc_ndef=1) a Type 2 tag: libnfshared's type 14 = CoreNFC's NFCMiFareTag, family Ultralight */
+			uint8_t atqa[2] = { (uint8_t)c->sens_res, (uint8_t)(c->sens_res >> 8) }, sak = c->sel_res;
+
+			[tag setValue:@14 forKey:@"type"];
+			[tag setValue:@1 forKey:@"technology"];
+			[tag setValue:uid forKey:@"identifier"];
+			[tag setValue:uid forKey:@"uid"];
+			[tag setValue:[NSData dataWithBytes:atqa length:2] forKey:@"atqa"];
+			[tag setValue:[NSData dataWithBytes:&sak length:1] forKey:@"sak"];
+			say("a Type 2 tag (NFC-A, %u-byte id)", c->id_length);
+		} else if (c->tech == HAKIOS_NFC_FELICA) {
 			uint8_t frame[9] = { 0x0c };
 			NSData *codes;
 			NSData *system = nil;
@@ -442,6 +761,7 @@ historical_bytes(const struct hakios_nfc_card *c)
 			}
 			self.polling = NO;
 			self.tech = w.card.tech;
+			self.card = w.card;
 			self.tag = [self makeTag:&w.card];
 			if (self.ended) {
 				say("a card, but the session has ended: not told");
@@ -466,6 +786,9 @@ historical_bytes(const struct hakios_nfc_card *c)
 	if (method & 0x10) {
 		techs |= HAKIOS_NFC_FELICA;                             /* ISO 18092 */
 	}
+	if ((method & 0x8) && ndef_on) {
+		techs |= HAKIOS_NFC_T2T;                                /* (corenfc_ndef=1) MIFARE Ultralight / NTAG too */
+	}
 	say("startPollingForTags: method %#llx config %#llx -> techs %#x", method, config, techs);
 	if (techs == 0) {
 		reply_error(completion, "startPollingForTags", nfc_error(1, @"only ISO 14443 and FeliCa cards are read here"));
@@ -476,10 +799,117 @@ historical_bytes(const struct hakios_nfc_card *c)
 	[self pollWithTechs:techs];
 }
 
+/* (corenfc_ndef=1) the tag object of an NDEF session: UID-only (nfcd's initWithNFTagForUIDOnly:) or, when the app wants
+   tags (sessionConfig 0x10), the whole one -- with the NDEF fields Core NFC's NFCNDEFTag reads without asking */
+- (id)ndefTag:(const struct hakios_nfc_card *)c full:(BOOL)full status:(long long)status capacity:(unsigned long long)capacity
+    length:(NSUInteger)length
+{
+	id tag = full ? [self makeTag:c] : [[NSClassFromString(@"NFTagInternal") alloc] init];
+
+	@try {
+		if (!full) {
+			NSData *uid = [NSData dataWithBytes:c->id length:c->id_length <= 10 ? c->id_length : 10];
+
+			[tag setValue:uid forKey:@"uid"];
+			[tag setValue:uid forKey:@"identifier"];
+		}
+		/* (NFTagInternal's ndefAvailability: 3 read only, 2 read and write, anything else not supported) */
+		[tag setValue:@(status == 3 ? 3 : 0) forKey:@"ndefAvailability"];
+		[tag setValue:@(length) forKey:@"ndefMessageSize"];
+		[tag setValue:@(capacity) forKey:@"ndefContainerSize"];
+	} @catch (NSException *e) {
+		say("NFTagInternal (NDEF fields): %s", e.reason.UTF8String);
+	}
+	return tag;
+}
+
+- (void)tellNDEF:(NSArray *)messages tags:(NSArray *)tags
+{
+	say("telling the client: %lu message(s), %lu tag(s) (didDetectNDEFMessages:)", (unsigned long)messages.count,
+	    (unsigned long)tags.count);
+	@try {
+		/* (a real block: CoreNFC calls it unconditionally -- nil would crash the app) */
+		[self.callbacks didDetectNDEFMessages:messages fromTags:tags connectedTagIndex:0 updateUICallback:^(long long ui) {
+			say("updateUICallback(%lld)", ui);
+		}];
+	} @catch (NSException *e) {
+		say("didDetectNDEFMessages: %s", e.reason.UTF8String);
+	}
+}
+
+- (void)pollNDEF
+{
+	dispatch_async(nfc_queue, ^{
+		if (!device_open()) {
+			return;
+		}
+		while (self.polling && !self.ended) {
+			struct hakios_nfc_wait w;
+			long long status = 1;
+			unsigned long long capacity = 0;
+			BOOL empty = NO;
+
+			memset(&w, 0, sizeof(w));
+			w.timeout_ms = 1000;
+			w.techs = HAKIOS_NFC_ISO_DEP_A | HAKIOS_NFC_ISO_DEP_B | HAKIOS_NFC_FELICA | HAKIOS_NFC_T2T;
+			if (ioctl(nfc_fd, HAKIOS_NFC_WAIT, &w) != 0) {
+				if (errno != ETIMEDOUT) {
+					say("NDEF: waiting for a tag: %s", strerror(errno));
+					usleep(500 * 1000);
+				}
+				continue;
+			}
+			struct hakios_nfc_card c = w.card;
+
+			self.tech = c.tech;
+			self.card = c;
+			NSData *bytes = ndef_read(&c, &status, &capacity, &empty);
+
+			if (self.ended) {
+				break;
+			}
+			if (self.ndefConfig & 0x10) {
+				/* the app's readerSession:didDetectTags: -- every tag, with its NDEF fields; the app drives from here */
+				self.tag = [self ndefTag:&c full:YES status:status capacity:capacity length:bytes.length];
+				self.polling = NO;
+				[self tellNDEF:@[] tags:@[ self.tag ]];
+				break;
+			}
+			id message = bytes != nil ? ndef_message(bytes) : nil;
+
+			if (message != nil) {
+				self.tag = [self ndefTag:&c full:NO status:status capacity:capacity length:bytes.length];
+				[self tellNDEF:@[ message ] tags:@[ self.tag ]];
+				if (self.ndefConfig & 0x40) {
+					self.polling = NO;      /* (CoreNFC invalidates the session itself: 204, then endSession:) */
+					break;
+				}
+			} else {
+				say("NDEF: a tag without a message: not told (as nfcd)");
+			}
+			/* one read a tag: wait until it has left, then poll again */
+			while (self.polling && !self.ended && card_present(&c)) {
+				usleep(300 * 1000);
+			}
+			ioctl(nfc_fd, HAKIOS_NFC_RELEASE);
+			self.tag = nil;
+		}
+	});
+}
+
 - (void)startPollingForNDEFMessagesWithSessionConfig:(unsigned long long)config completion:(id)completion
 {
-	say("startPollingForNDEFMessages: not served yet");
-	reply_error(completion, "startPollingForNDEF", nfc_error(1, @"NDEF reader sessions are not served yet"));
+	if (!ndef_on) {
+		say("startPollingForNDEFMessages: not served (corenfc_ndef=1 serves it)");
+		reply_error(completion, "startPollingForNDEF", nfc_error(1, @"NDEF reader sessions are not served yet"));
+		return;
+	}
+	say("startPollingForNDEFMessages: sessionConfig %#llx", config);
+	self.ndefSession = YES;
+	self.ndefConfig = config;
+	self.polling = YES;
+	reply_error(completion, "startPollingForNDEF", nil);    /* (at once: the app's thread waits for it) */
+	[self pollNDEF];
 }
 
 - (void)stopPollingWithCompletion:(id)completion
@@ -504,8 +934,17 @@ historical_bytes(const struct hakios_nfc_card *c)
 		}
 		reply_error(completion, "restartPolling", nil);
 	});
-	[self pollWithTechs:self.tech ? (self.tech == HAKIOS_NFC_FELICA ? HAKIOS_NFC_FELICA :
-	    HAKIOS_NFC_ISO_DEP_A | HAKIOS_NFC_ISO_DEP_B) : 7];
+	if (self.ndefSession && ndef_on) {
+		self.tag = nil;
+		[self pollNDEF];
+		return;
+	}
+	uint32_t again = self.tech == HAKIOS_NFC_FELICA ? HAKIOS_NFC_FELICA : HAKIOS_NFC_ISO_DEP_A | HAKIOS_NFC_ISO_DEP_B;
+
+	if (ndef_on && self.tech != HAKIOS_NFC_FELICA) {
+		again |= HAKIOS_NFC_T2T;
+	}
+	[self pollWithTechs:self.tech ? again : 7];
 }
 
 - (void)connect:(id)tag completion:(id)completion
@@ -583,9 +1022,39 @@ historical_bytes(const struct hakios_nfc_card *c)
 {
 	static const char *const types[] = { "@", "@" };
 
-	if (block_takes(completion, "ndefRead", types, 2)) {
-		((void (^)(NSError *, id))completion)(nfc_error(1, @"NDEF is not served yet"), nil);
+	if (!ndef_on) {
+		if (block_takes(completion, "ndefRead", types, 2)) {
+			((void (^)(NSError *, id))completion)(nfc_error(1, @"NDEF is not served yet"), nil);
+		}
+		return;
 	}
+	completion = reply_kept(completion);
+	dispatch_async(nfc_queue, ^{
+		NSError *error = nil;
+		id message = nil;
+
+		if (self.tag == nil) {
+			error = nfc_error(104, @"no tag connected");
+		} else {
+			struct hakios_nfc_card c = self.card;
+			long long status = 1;
+			unsigned long long capacity = 0;
+			BOOL empty = NO;
+			NSData *bytes = ndef_read(&c, &status, &capacity, &empty);
+
+			if (bytes != nil) {
+				message = ndef_message(bytes);
+			}
+			/* (nil, nil) for a formatted tag without a message: Core NFC makes it 403, zero-length message */
+			if (message == nil && !(status == 3 && empty)) {
+				error = nfc_error(102, @"no NDEF message could be read from the tag");
+			}
+		}
+		say("ndefRead: %s", message ? "a message" : error ? "an error" : "empty");
+		if (block_takes(completion, "ndefRead", types, 2)) {
+			((void (^)(NSError *, id))completion)(error, message);
+		}
+	});
 }
 
 - (void)ndefWrite:(id)message completion:(id)completion
@@ -597,9 +1066,31 @@ historical_bytes(const struct hakios_nfc_card *c)
 {
 	static const char *const types[] = { "q", "Q", "@" };
 
-	if (block_takes(completion, "checkNdefSupport", types, 3)) {
-		((void (^)(long long, unsigned long long, NSError *))completion)(1, 0, nil);       /* (1: not supported) */
+	if (!ndef_on) {
+		if (block_takes(completion, "checkNdefSupport", types, 3)) {
+			((void (^)(long long, unsigned long long, NSError *))completion)(1, 0, nil);       /* (1: not supported) */
+		}
+		return;
 	}
+	completion = reply_kept(completion);
+	dispatch_async(nfc_queue, ^{
+		long long status = 1;
+		unsigned long long capacity = 0;
+		NSError *error = nil;
+
+		if (self.tag == nil) {
+			error = nfc_error(104, @"no tag connected");
+		} else {
+			struct hakios_nfc_card c = self.card;
+			BOOL empty = NO;
+
+			(void)ndef_read(&c, &status, &capacity, &empty);
+		}
+		say("checkNdefSupport: status %lld, capacity %llu%s", status, capacity, error ? " (no tag)" : "");
+		if (block_takes(completion, "checkNdefSupport", types, 3)) {
+			((void (^)(long long, unsigned long long, NSError *))completion)(status, capacity, error);
+		}
+	});
 }
 
 - (void)writeProtectNDEFTagWithCompletion:(id)completion
@@ -650,7 +1141,12 @@ historical_bytes(const struct hakios_nfc_card *c)
 
 - (void)prioritizeSessionWithCompletion:(id)completion
 {
-	reply_error(completion, "prioritizeSession", nil);
+	static const char *const none[] = { NULL };
+
+	/* (its reply takes no argument -- reply_error() passed one and block_takes() refused it: never answered until 12-06) */
+	if (completion != nil && block_takes(completion, "prioritizeSession", none, 0)) {
+		((void (^)(void))completion)();
+	}
 }
 
 - (void)createHandoffTokenWithCompletion:(id)completion
@@ -774,6 +1270,8 @@ main(void)
 			return 0;
 		}
 		crash_record_on();
+		ndef_on = boot_word("corenfc_ndef=1");
+		say("NDEF reader sessions: %s", ndef_on ? "served (corenfc_ndef=1)" : "not served (corenfc_ndef=1 serves them)");
 		if (dlopen("/System/Library/Frameworks/CoreNFC.framework/CoreNFC", RTLD_NOW) == NULL ||
 		    dlopen("/usr/lib/libnfshared.dylib", RTLD_NOW) == NULL) {
 			say("CoreNFC / libnfshared: %s", dlerror());

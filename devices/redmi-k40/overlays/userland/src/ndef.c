@@ -8,6 +8,7 @@ ndef_parse(const uint8_t *msg, size_t len, struct ndef_record *out, int max)
 {
 	size_t at = 0;
 	int n = 0;
+	bool chained = false;                    /* inside a chunked record's chain */
 
 	if (msg == NULL || len == 0) {
 		return NDEF_BAD;
@@ -17,14 +18,14 @@ ndef_parse(const uint8_t *msg, size_t len, struct ndef_record *out, int max)
 		uint32_t payload_len;
 		struct ndef_record r;
 
-		if (h & 0x20) {
-			return NDEF_CHUNKED;
-		}
 		if ((n == 0) != ((h & 0x80) != 0)) {
 			return NDEF_BAD;                /* MB on the first record and on no other */
 		}
-		if ((h & 0x07) == NDEF_TNF_UNCHANGED || (h & 0x07) == 7) {
-			return NDEF_BAD;                /* unchanged only inside a chunked record; 7 is reserved */
+		if ((h & 0x07) == 7 || (((h & 0x07) == NDEF_TNF_UNCHANGED) != chained)) {
+			return NDEF_BAD;                /* 7 is reserved; unchanged exactly for a chain's middle and last chunks */
+		}
+		if (chained && (h & 0x08)) {
+			return NDEF_BAD;                /* a later chunk has no ID */
 		}
 		if (at >= len) {
 			return NDEF_BAD;
@@ -52,6 +53,12 @@ ndef_parse(const uint8_t *msg, size_t len, struct ndef_record *out, int max)
 		if ((h & 0x07) == NDEF_TNF_EMPTY && (type_len != 0 || id_len != 0 || payload_len != 0)) {
 			return NDEF_BAD;
 		}
+		if (((h & 0x07) == NDEF_TNF_UNKNOWN || (h & 0x07) == NDEF_TNF_UNCHANGED) && type_len != 0) {
+			return NDEF_BAD;                /* no type for unknown, none for a later chunk */
+		}
+		if ((h & 0x07) == NDEF_TNF_EMPTY && (h & 0x20)) {
+			return NDEF_BAD;
+		}
 		if (len - at < (size_t)type_len + id_len || len - at - type_len - id_len < payload_len) {
 			return NDEF_BAD;
 		}
@@ -71,15 +78,16 @@ ndef_parse(const uint8_t *msg, size_t len, struct ndef_record *out, int max)
 			return NDEF_TOO_MANY;
 		}
 		out[n++] = r;
+		chained = (h & 0x20) != 0;
 		if (r.me) {
-			return at == len ? n : NDEF_BAD;  /* nothing after the last record */
+			return at == len && !chained ? n : NDEF_BAD;  /* nothing after the last record; no chain left open */
 		}
 	}
 	return NDEF_BAD;                        /* the end came before a record with ME */
 }
 
 int
-ndef_t2t_cc(const uint8_t cc[4], size_t *data_bytes, bool *writable)
+ndef_t2t_cc(const uint8_t cc[4], size_t *data_bytes, bool *readable, bool *writable)
 {
 	if (cc[0] != 0xE1) {
 		return NDEF_NONE;
@@ -88,7 +96,8 @@ ndef_t2t_cc(const uint8_t cc[4], size_t *data_bytes, bool *writable)
 		return NDEF_BAD;                /* a major version this reader does not know */
 	}
 	*data_bytes = (size_t)cc[2] * 8;
-	*writable = (cc[3] & 0xF0) == 0 && (cc[3] & 0x0F) == 0;
+	*readable = (cc[3] & 0xF0) == 0;
+	*writable = *readable && (cc[3] & 0x0F) == 0;
 	return NDEF_OK;
 }
 
@@ -205,6 +214,9 @@ ndef_t4t_cc(const uint8_t *cc, size_t len, struct ndef_t4t_cc *out)
 	} else {
 		return NDEF_BAD;
 	}
+	if (out->max_size < (out->extended ? 5u : 3u)) {
+		return NDEF_BAD;
+	}
 	if (out->mle < 0x000F || out->file_id == 0x0000 || out->file_id == 0xE102 || out->file_id == 0xE103 ||
 	    out->file_id == 0x3F00 || out->file_id == 0x3FFF || out->file_id == 0xFFFF) {
 		return NDEF_BAD;
@@ -213,12 +225,19 @@ ndef_t4t_cc(const uint8_t *cc, size_t len, struct ndef_t4t_cc *out)
 }
 
 int
-ndef_t4t_nlen(const uint8_t *head, size_t len, bool extended, uint32_t *msg_len)
+ndef_t4t_nlen(const uint8_t *head, size_t len, bool extended, uint32_t max_size, uint32_t *msg_len)
 {
 	if (len < (extended ? 4u : 2u)) {
 		return NDEF_SHORT;
 	}
 	*msg_len = extended ? (uint32_t)head[0] << 24 | (uint32_t)head[1] << 16 | (uint32_t)head[2] << 8 | head[3] :
 	    (uint32_t)head[0] << 8 | head[1];
-	return *msg_len == 0 ? NDEF_NONE : NDEF_OK;
+	if (*msg_len == 0) {
+		return NDEF_EMPTY;
+	}
+	if ((!extended && *msg_len == 0xFFFF) || max_size < (extended ? 4u : 2u) ||
+	    *msg_len > max_size - (extended ? 4u : 2u)) {
+		return NDEF_BAD;
+	}
+	return NDEF_OK;
 }

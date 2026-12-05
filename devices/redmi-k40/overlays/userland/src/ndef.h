@@ -17,7 +17,8 @@
 #define NDEF_BAD        -2      /* the bytes do not follow the format */
 #define NDEF_SHORT      -3      /* the message runs past the bytes given: read more (see *need) */
 #define NDEF_TOO_MANY   -4      /* more records than room for them */
-#define NDEF_CHUNKED    -5      /* a chunked record (CF): not taken -- tags in the wild do not use them */
+#define NDEF_CHUNKED    -5      /* (no longer returned: chunked records are taken, each chunk a record) */
+#define NDEF_EMPTY      -6      /* Type 4: NLEN 0 -- formatted for NDEF, no message (not the same as NDEF_NONE) */
 
 /* the TNF values */
 #define NDEF_TNF_EMPTY      0
@@ -40,12 +41,15 @@ struct ndef_record {
 };
 
 /* An NDEF message's records: the count (>= 1), or a negative result. An empty buffer is NDEF_BAD (an empty message on
- * a tag is one record of TNF empty: 0xD0 0x00 0x00). */
+ * a tag is one record of TNF empty: 0xD0 0x00 0x00). A chunked record comes as its chunks, one record each (the first
+ * with CF and the type, then TNF 6 ones; CoreNFC joins them); its chain must end before the message does. */
 int ndef_parse(const uint8_t *msg, size_t len, struct ndef_record *out, int max);
 
 /* Type 2 (NTAG, MIFARE Ultralight): page 3, the capability container. Its data area's size in bytes, and whether it
- * may be written. NDEF_NONE without the NDEF magic 0xE1. */
-int ndef_t2t_cc(const uint8_t cc[4], size_t *data_bytes, bool *writable);
+ * may be read (CC3's high nibble 0) and written (its low nibble 0). NDEF_NONE without the NDEF magic 0xE1. The caller
+ * caps what it reads at data_bytes (lock / memory control areas inside the data area are not taken out: NTAG21x and
+ * Ultralight keep theirs after it). */
+int ndef_t2t_cc(const uint8_t cc[4], size_t *data_bytes, bool *readable, bool *writable);
 
 /* Type 2: the data area (from page 4) as far as read: the NDEF message's offset and length. NDEF_SHORT with *need =
  * the bytes from page 4 that hold the whole message; NDEF_NONE at a terminator TLV or the end without one. */
@@ -71,7 +75,8 @@ struct ndef_t4t_cc {
 };
 int ndef_t4t_cc(const uint8_t *cc, size_t len, struct ndef_t4t_cc *out);
 
-/* Type 4: the NDEF file's first bytes -> the message's length (NLEN, or ENLEN when extended). */
-int ndef_t4t_nlen(const uint8_t *head, size_t len, bool extended, uint32_t *msg_len);
+/* Type 4: the NDEF file's first bytes -> the message's length (NLEN, or ENLEN when extended); NDEF_EMPTY for 0,
+ * NDEF_BAD past the file's max_size (or NLEN 0xFFFF, reserved). */
+int ndef_t4t_nlen(const uint8_t *head, size_t len, bool extended, uint32_t max_size, uint32_t *msg_len);
 
 #endif

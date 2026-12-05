@@ -295,8 +295,9 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		# (12-05) the stand-in for nfcd's Core NFC service over the port's NFC reader (src/corenfc_server.m, the job
 		# com.hakios.corenfc, boot-arg corenfc=1; the reader's ioctls from the kernel's own bsd/sys/hakios.nfc.h), and a
 		# client of it with Core NFC's public API, as an application has it (src/corenfc_probe.m, its Info.plist embedded)
+		# (12-06: + src/ndef.c, the NDEF reader sessions' tag formats, corenfc_ndef=1)
 		$DYN -fobjc-arc -framework Foundation -I../devices/redmi-k40/overlays/xnu/files/bsd/sys -o obj/corenfc_server \
-			src/corenfc_server.m &&
+			src/corenfc_server.m src/ndef.c &&
 			{ ${LDID:-ldid} -Ssrc/corenfc_server.entitlements obj/corenfc_server 2>/dev/null ||
 			  echo "build.sh: no ldid: corenfc_server is unsigned"; }
 		$DYN -fobjc-arc -framework Foundation -framework CoreNFC -sectcreate __TEXT __info_plist src/corenfc_probe-Info.plist \
