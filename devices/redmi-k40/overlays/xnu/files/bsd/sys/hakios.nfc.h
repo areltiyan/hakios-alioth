@@ -24,12 +24,19 @@
 #define HAKIOS_NFC_ISO_DEP_A    0x1u
 #define HAKIOS_NFC_ISO_DEP_B    0x2u
 #define HAKIOS_NFC_FELICA       0x4u
+/*
+ * (2026-12-06) NFC Forum Type 2 tags (NTAG, MIFARE Ultralight): NFC-A cards the chip activates with protocol 0x02 over
+ * the Frame interface; XFER passes a raw tag command (READ 30 pp, ...) without CRC, the answer without the chip's status
+ * byte. Only when asked for: a WAIT without this bit (or with techs 0: the first three) gets such a tag as before, as
+ * ISO_DEP_A with protocol 0x02 -- programs that know only the three bits see no change.
+ */
+#define HAKIOS_NFC_T2T          0x8u
 
 #define HAKIOS_NFC_MAX          512     /* the most one command or answer may be */
 
 struct hakios_nfc_card {
 	uint32_t tech;                  /* one of the bits above */
-	uint8_t protocol;               /* NCI: 0x04 ISO-DEP, 0x03 T3T (FeliCa) */
+	uint8_t protocol;               /* NCI: 0x04 ISO-DEP, 0x03 T3T (FeliCa), 0x02 T2T, 0x80 NXP's MIFARE Classic */
 	uint8_t interface;              /* NCI: 0x02 ISO-DEP, 0x01 Frame */
 	uint8_t bit_rate;               /* NFC-F: 1 = 212, 2 = 424 kbit/s */
 	uint8_t reserved;
@@ -45,7 +52,7 @@ struct hakios_nfc_card {
 
 struct hakios_nfc_wait {
 	uint32_t timeout_ms;            /* how long to poll (at most 60000) */
-	uint32_t techs;                 /* which to poll for (0: all three) */
+	uint32_t techs;                 /* which to poll for (0: ISO_DEP_A | ISO_DEP_B | FELICA) */
 	struct hakios_nfc_card card;    /* out */
 };
 

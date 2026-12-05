@@ -620,6 +620,7 @@ static struct {
 	uint8_t interface_error;        /* CORE_INTERFACE_ERROR_NTF's status, 0 if none */
 	struct hakios_nfc_card card;
 	unsigned cards_seen;
+	uint32_t techs;                 /* what the WAIT asked for (HAKIOS_NFC_T2T: protocol 0x02 reported as T2T) */
 } rd_state;
 
 static uint8_t rx_packet[NCI_MAX];
@@ -647,7 +648,8 @@ parse_activation(const uint8_t *p, unsigned length)
 	}
 	switch (a[3]) {
 	case 0x00:                      /* NFC-A poll: SENS_RES (2), NFCID1 length, NFCID1, SEL_RES length, SEL_RES */
-		c.tech = HAKIOS_NFC_ISO_DEP_A;
+		/* (12-06) a Type 2 tag (protocol 0x02, the Frame interface) as T2T when asked; otherwise as before */
+		c.tech = c.protocol == 0x02 && (rd_state.techs & HAKIOS_NFC_T2T) ? HAKIOS_NFC_T2T : HAKIOS_NFC_ISO_DEP_A;
 		if (l1 >= 3) {
 			c.sens_res = (uint16_t)(t[0] | t[1] << 8);
 			c.id_length = t[2] <= 10 && 3u + t[2] <= l1 ? t[2] : 0;
@@ -711,7 +713,7 @@ parse_activation(const uint8_t *p, unsigned length)
 	say("nfc: card %u activated: %s, protocol %#x, interface %#x (%s), %u-byte id, %u bytes of parameters, data "
 	    "packets up to %u bytes, %u credit(s)\n", rd_state.cards_seen,
 	    c.tech == HAKIOS_NFC_ISO_DEP_A ? "NFC-A" : c.tech == HAKIOS_NFC_ISO_DEP_B ? "NFC-B" :
-	    c.tech == HAKIOS_NFC_FELICA ? "NFC-F" : "?", c.protocol, c.interface, rf_interface_name(c.interface),
+	    c.tech == HAKIOS_NFC_FELICA ? "NFC-F" : c.tech == HAKIOS_NFC_T2T ? "NFC-A Type 2" : "?", c.protocol, c.interface, rf_interface_name(c.interface),
 	    c.id_length, c.params_length, rd_state.max_payload, rd_state.credits);
 }
 
@@ -743,7 +745,8 @@ handle_ntf(const uint8_t *p, unsigned length)
 		unsigned l = p[6];
 		uint8_t type = length > 7 + l ? p[7 + l] : 0;
 
-		if ((p[4] == 0x04 || p[4] == 0x03) && rd_state.select_id == 0) {
+		if ((p[4] == 0x04 || p[4] == 0x03 || (p[4] == 0x02 && (rd_state.techs & HAKIOS_NFC_T2T))) &&
+		    rd_state.select_id == 0) {
 			rd_state.select_id = p[3];
 			rd_state.select_protocol = p[4];
 		}
@@ -826,9 +829,10 @@ reader_wait(struct hakios_nfc_wait *w)
 	if (timeout == 0 || timeout > 60000) {
 		timeout = timeout == 0 ? 10000 : 60000;
 	}
+	rd_state.techs = techs;
 	if (!rd_state.discovering) {
 		discover[0] = 0x21, discover[1] = 0x03, discover[3] = 0;
-		if (techs & (HAKIOS_NFC_ISO_DEP_A)) {
+		if (techs & (HAKIOS_NFC_ISO_DEP_A | HAKIOS_NFC_T2T)) {
 			discover[n++] = 0x00, discover[n++] = 0x01, discover[3]++;     /* NFC-A passive poll, every period */
 		}
 		if (techs & HAKIOS_NFC_ISO_DEP_B) {
