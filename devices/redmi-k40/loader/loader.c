@@ -1897,6 +1897,13 @@ static void block_io2_probe(efi_handle h, efi_block_io *bio);
 static int block_probe_requested;       /* ufs_probe=1: block_io2_probe() at block_start() */
 static efi_block_io *block_bios[BLOCK_MAX_PARTS];
 static int block_enabled;
+/*
+ * (2026-12-06, PLAN W1; work/notes/wake-sources-1206.md section 4) "blk_wfe=1" on the line: once this core only watches,
+ * the pause between two looks at the kernel's block mailbox is a WFE (the event stream's ~53 us tick) instead of 64
+ * looks with a spin between them -- with ufs>=2 this core otherwise never idles for the whole run (no small-cluster
+ * power-down, constant cache maintenance). A request then waits up to one tick longer. 0 / absent: as before.
+ */
+static int blk_wfe;
 static int block_write_requested;       /* ufs_write=1 on the command line */
 static int block_write_part = -1;       /* the only partition a write may reach; -1: none, writes refused */
 /* and from which of its blocks: BLOCK_WRITE_FIRST, or for the DSU's darwin DD_WRITE_FIRST (nothing of the build in it) */
@@ -2817,7 +2824,10 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			block_poll();
 		}
 		usb_poll_command();
-		if (block_enabled) {
+		if (block_enabled && blk_wfe && watching_only) {
+			block_poll();
+			__asm__ volatile ("wfe");               /* (blk_wfe=1: until the event stream's next tick) */
+		} else if (block_enabled) {
 			/*
 			 * The pause is spent looking at the kernel's mailbox: with one look a pass, a
 			 * request waited 60-75 us on average before this core noticed it, more than a
@@ -3765,7 +3775,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	block_write_requested = 0;
 	block_write_part = -1;
 	block_write_first = BLOCK_WRITE_FIRST;
+	blk_wfe = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
+		blk_wfe |= starts_with(c, "blk_wfe=1") && (c == pi.cmdline || c[-1] == ' ') && (c[9] == 0 || c[9] == ' ');
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
 			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
 		}
