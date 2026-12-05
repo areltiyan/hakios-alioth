@@ -749,11 +749,71 @@ panel_wake_steps(void)                  /* (panel_mtx held, or alone: the kernel
 	return rc;
 }
 
+/*
+ * (2026-12-06, PLAN W7/C6 step S0; work/notes/display-off-power-1206.md) Boot-arg disp_census=1, read only: 1 s and 30 s
+ * after the panel went to sleep, the frames INTF_1 sent since -- the tear check's height is 0xffff, so without the
+ * panel's TE the engine may still start an auto-refresh frame every ~218 ms to a sleeping panel. Nothing is turned off
+ * while the panel sleeps today, so the register reads are safe; they are skipped once it is awake. 0 / absent: nothing.
+ */
+static thread_call_t census_call;
+static uint32_t census_frames_at_sleep, census_on = 2;  /* (2: not looked at yet) */
+static uint64_t census_slept_at;
+
+static void
+census_work(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	uint64_t ns;
+	uint32_t frames;
+
+	if (panel_mtx == NULL) {
+		return;
+	}
+	lck_mtx_lock(panel_mtx);
+	if (panel_asleep) {
+		frames = intf_rd(INTF_FRAME_COUNT);
+		absolutetime_to_nanoseconds(mach_absolute_time() - census_slept_at, &ns);
+		printf("alioth panel: disp_census: %u frames sent to the sleeping panel in %llu ms (INTF frame count %#x -> %#x), "
+		    "autorefresh %#x\n", frames - census_frames_at_sleep, ns / NSEC_PER_MSEC, census_frames_at_sleep, frames,
+		    intf_rd(TEAR_AUTOREFRESH_CONFIG));
+		if (ns < 2 * NSEC_PER_SEC) {
+			uint64_t again;
+
+			nanoseconds_to_absolutetime(30 * NSEC_PER_SEC, &again);
+			thread_call_enter_delayed(census_call, census_slept_at + again);
+		}
+	}
+	lck_mtx_unlock(panel_mtx);
+}
+
+static void
+census_arm(void)                        /* (panel_mtx held: the panel just went to sleep) */
+{
+	uint64_t later;
+
+	if (census_on == 2) {
+		uint32_t on = 0;
+
+		census_on = PE_parse_boot_argn("disp_census", &on, sizeof(on)) && on == 1;
+		if (census_on) {
+			census_call = thread_call_allocate_with_options(census_work, NULL, THREAD_CALL_PRIORITY_USER, 0);
+			census_on = census_call != NULL;
+		}
+	}
+	if (!census_on) {
+		return;
+	}
+	census_slept_at = mach_absolute_time();
+	census_frames_at_sleep = intf_rd(INTF_FRAME_COUNT);
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &later);
+	thread_call_enter_delayed(census_call, census_slept_at + later);
+}
+
 int
 alioth_panel_power(bool on)
 {
 	static const uint8_t display_off[] = { 0x28, 0x00 }, control[] = { 0x53, 0x20 }, sleep_in[] = { 0x10, 0x00 };
 	uint32_t enabled = 0;
+	uint64_t wake_started, wake_ns;
 	int rc;
 
 	PE_parse_boot_argn("panel_sleep", &enabled, sizeof(enabled));
@@ -778,11 +838,21 @@ alioth_panel_power(bool on)
 		delay_for_interval(120, NSEC_PER_MSEC);
 		panel_asleep = rc == 0;
 		printf("alioth panel: asleep with the display off%s (%d)\n", rc == 0 ? "" : ": NOT ALL OF IT", rc);
+		if (panel_asleep) {
+			census_arm();
+		}
 		lck_mtx_unlock(panel_mtx);
 		return rc;
 	}
+	if (census_call != NULL) {
+		thread_call_cancel(census_call);
+	}
+	wake_started = mach_absolute_time();
 	rc = panel_wake_steps();
-	printf("alioth panel: awake at %u Hz%s (%d)\n", panel_rate, rc == 0 ? "" : ": SOMETHING FAILED", rc);
+	absolutetime_to_nanoseconds(mach_absolute_time() - wake_started, &wake_ns);
+	/* (12-06: the wake's own time too -- R-6's budget for anything turned off while asleep) */
+	printf("alioth panel: awake at %u Hz in %llu ms%s (%d)\n", panel_rate, wake_ns / NSEC_PER_MSEC,
+	    rc == 0 ? "" : ": SOMETHING FAILED", rc);
 	if (rc == 0 && panel_rate == 120) {
 		refresh_arm();
 	}
