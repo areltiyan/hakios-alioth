@@ -1130,6 +1130,48 @@ static unsigned focaltech_mixed_dumps;                  /* such frames dumped so
 static void focaltech_dump_frame(const char *what);
 static uint32_t focaltech_report_ctrl = FOCALTECH_READ_CTRL;   /* boot-arg touch_read_ctrl (a report read only) */
 
+/*
+ * (issue #4) A replacement panel's part sends real touch reports with 00 00 where the CRC belongs. Such a frame is
+ * taken only if it is whole as a report: no gesture, a sane count, every touch inside the panel, 0xff after the last.
+ * All-0x01 frames (its answer with nothing to report) and all-zero frames fail this.
+ * (2026-12-06: the reporter's patch -- @areltiyan, kit-v1.9 + this: 0 good reports in 7068 looks before, 2599 in 3816
+ * after -- behind boot-arg touch_crc0=1, off by default: this phone's own part always sends its CRC.)
+ */
+static int focaltech_crc0 = -1;         /* (-1: the boot-arg not looked at yet) */
+
+static bool
+focaltech_report_whole(const uint8_t *report, uint32_t length)
+{
+	uint32_t count, slots;
+
+	if (length < FOCALTECH_TOUCH_REPORT_LEN || report[0] != 0 || report[1] > FOCALTECH_MAX_TOUCHES) {
+		return false;
+	}
+	count = report[1];
+	for (slots = 0; slots < FOCALTECH_MAX_TOUCHES; slots++) {
+		const uint8_t *touch = report + 2 + 6 * slots;
+		uint32_t x, y;
+
+		if ((touch[2] >> 4) >= FOCALTECH_MAX_TOUCHES) {
+			break;
+		}
+		x = ((uint32_t)(touch[0] & 0x0f) << 11) | ((uint32_t)touch[1] << 3) | ((uint32_t)touch[4] >> 5);
+		y = ((uint32_t)(touch[2] & 0x0f) << 11) | ((uint32_t)touch[3] << 3) | (((uint32_t)touch[4] & 0x1c) >> 2);
+		if ((touch[0] >> 6) == 3 || x >= TOUCH_MAX_X || y >= TOUCH_MAX_Y || (x == 0 && y == 0)) {
+			return false;
+		}
+	}
+	if (slots == 0 || slots < count) {
+		return false;
+	}
+	for (uint32_t i = 2 + 6 * slots; i < FOCALTECH_TOUCH_REPORT_LEN; i++) {
+		if (report[i] != 0xff) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static bool
 focaltech_read(uint8_t address, uint8_t *data, uint32_t length)
 {
@@ -1169,7 +1211,26 @@ focaltech_read(uint8_t address, uint8_t *data, uint32_t length)
 			uint16_t expected = focaltech_crc(focaltech_rx + data_offset, length);
 			uint16_t received = (uint16_t)(focaltech_rx[data_offset + length] |
 			    focaltech_rx[data_offset + length + 1] << 8);
-			if (expected == received) {
+			if (focaltech_crc0 < 0) {
+				uint32_t on = 0;
+
+				focaltech_crc0 = PE_parse_boot_argn("touch_crc0", &on, sizeof(on)) && on == 1;
+				if (focaltech_crc0) {
+					printf("focaltech: touch_crc0=1: a whole touch report with 00 00 for its CRC is taken (issue #4)\n");
+				}
+			}
+			bool no_crc = focaltech_crc0 && report && received == 0 && expected != 0 &&
+			    focaltech_report_whole(focaltech_rx + data_offset, length);
+
+			if (no_crc) {
+				static bool said;
+
+				if (!said) {
+					said = true;
+					printf("focaltech: a whole touch report with 00 00 for its CRC: taken (issue #4)\n");
+				}
+			}
+			if (expected == received || no_crc) {
 				memcpy(data, focaltech_rx + data_offset, length);
 				sleep_us(150);		/* minimum CS-high time in the vendor driver */
 				return true;
