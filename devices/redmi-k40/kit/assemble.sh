@@ -203,8 +203,23 @@ EOF
 cp "$O/alioth-xnu.img" "$OUT/boot/alioth-boot.img"
 echo "copying the system image ($(( $(stat -c %s "$U/system.apfs") >> 20 )) MB)"
 cp "$U/system.apfs" "$OUT/boot/system.apfs"
+# (keep-data mode, optional) the system image's CRC-32 -- zlib's, the one the loader's "oem verify" prints, in hex --
+# and its length: start.ps1 -Persist compares the image the loader read from the phone's DSU with it, and boots from
+# RAM as start.bat does when they differ. "<8 hex digits> <bytes>"
+python3 - "$OUT/boot/system.apfs" <<'EOF'
+import sys, zlib
+path = sys.argv[1]
+crc = size = 0
+with open(path, 'rb') as f:
+    for block in iter(lambda: f.read(16 << 20), b''):
+        crc = zlib.crc32(block, crc)
+        size += len(block)
+with open(path + '.crc32', 'w') as out:
+    out.write('%08x %d\n' % (crc & 0xffffffff, size))
+print('system.apfs: CRC-32 %08x, %d bytes (boot/system.apfs.crc32)' % (crc & 0xffffffff, size))
+EOF
 P=$ROOT/devices/redmi-k40/kit/package
-cp "$P"/start.ps1 "$P"/*.bat "$P"/说明.txt "$P"/README.txt "$OUT/"
+cp "$P"/*.ps1 "$P"/*.bat "$P"/说明.txt "$P"/README.txt "$OUT/"
 cp "$P"/apps-说明.txt "$OUT/apps/说明.txt"
 cp "$PT"/adb.exe "$PT"/fastboot.exe "$PT"/AdbWinApi.dll "$PT"/AdbWinUsbApi.dll "$OUT/bin/" 2> /dev/null || true
 # the apps written for this port, from their releases on GitHub (installed at every boot from apps/)
@@ -217,3 +232,4 @@ echo
 echo "assemble: the package is $OUT"
 echo "  With the phone in Android and connected, run start.bat (启动.bat) there. Nothing is flashed; a reboot brings Android back."
 echo "  It holds Apple's files, the vendor's firmware and your Wi-Fi password: keep it to yourself."
+echo "  Optional: keep iOS's data between boots (Android's DSU, needs root; unencrypted on the phone): dsu.bat, README.txt."
