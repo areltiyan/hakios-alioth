@@ -406,7 +406,7 @@ static void *
 write_out(void *arg)
 {
 	const char *path = arg;
-	uint64_t written = 0;
+	uint64_t written = 0, synced_at = 0;    /* (synced_at: `written' at the last fsync) */
 	time_t synced = time(NULL);
 
 	for (;;) {
@@ -495,9 +495,12 @@ write_out(void *arg)
 				pause();                         /* (ending would only have launchd start it again) */
 			}
 		}
-		if (time(NULL) - synced >= 2) {
+		/* (12-06, notes/wake-sources-1206.md: only when something came since -- an fsync every 2 s with nothing new was
+		   a disk flush every 2 s on a sleeping phone) */
+		if (time(NULL) - synced >= 2 && (written != synced_at || dropped != 0)) {
 			fsync(out_fd);                           /* what a sudden end of the run would lose: ~2 s */
 			synced = time(NULL);
+			synced_at = written;
 		}
 	}
 	return NULL;
@@ -576,7 +579,18 @@ main(void)
 	/*
 	 * The reader: only from the kernel into memory, never waiting for the disk (run 115804 lost 172 KB in a burst of
 	 * the boot while one thread wrote and fsync'ed: the kernel's tee ran over meanwhile).
+	 * (12-06, notes/wake-sources-1206.md) Boot-arg logsave_dark_ms=N (200..2000): while SpringBoard has blanked the
+	 * screen, a look every N ms instead of 100 (a burst longer than the kernel's console keeps is noted as lost, as
+	 * ever). 0 / absent: every 100 ms, as before.
 	 */
+	long dark_ms = boot_value("logsave_dark_ms");
+
+	if (dark_ms != 0 && (dark_ms < 200 || dark_ms > 2000)) {
+		say("logsave_dark_ms=%ld is outside 200..2000: not taken\n", dark_ms);
+		dark_ms = 0;
+	} else if (dark_ms > 0) {
+		say("logsave_dark_ms=%ld: with the screen blanked a look every %ld ms\n", dark_ms, dark_ms);
+	}
 	for (;;) {
 		uint64_t n;
 
@@ -601,6 +615,6 @@ main(void)
 		if (pos < head->total) {
 			continue;                                /* more there already */
 		}
-		usleep(100000);
+		usleep(dark_ms > 0 && screen_blank() ? (useconds_t)dark_ms * 1000 : 100000);
 	}
 }
