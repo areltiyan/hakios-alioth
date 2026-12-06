@@ -3729,6 +3729,45 @@ alioth_keep_release(struct alioth_keep *k)
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 
 /*
+ * (2026-12-06, R-9 G5) Three answers CoreAnimation's new_metal_context reads, given here and no longer left to Apple's
+ * tables. _MTLDevice's getters forward to its _MTLDeviceFeatureQueries (+0x160), whose answers follow the families the
+ * feature profile pushed -- so a metal_profile= or one family more would move them without anybody deciding it, and
+ * each decides a road of the compositor. Each is the answer Apple's table gives today at profile 1 (R-9 section 3), so
+ * nothing a working application sees changes:
+ *   - tile shaders NO (= supportsFamily:Apple4, NO): the tile entry points of AliothMetalRenderEncoder are stubs and
+ *     the Adreno has no imageblocks; CA's get_tile_pipeline / tile_downsample_surface are taken only on YES;
+ *   - extended XR10 formats NO (= Apple3, NO): alioth_drawable.m's IOSurface table refuses the XR family, whose
+ *     IOSurfaces the kernel makes 'BGRA'; CA's offscreen surfaces stay BGRA8;
+ *   - memoryless render targets YES (= Apple1, YES): a memoryless texture is made without memory and given it at a
+ *     first real use (-newTextureWithDescriptor:, metal_lazy_memoryless). CA's add_memoryless_textures has not been
+ *     tried on it, so boot-arg metal_memoryless=0 answers NO (a kill switch; CA_ENABLE_MEMORYLESS is CA's own).
+ * The others it reads (FP16, raster order groups, SIMD-group, YCbCr 12-bit) are still Apple's: their values are to be
+ * read on the phone first (R-9 S1), and answering one differently would change what applications see.
+ */
+- (BOOL)supportsTileShaders         { return NO; }
+- (BOOL)supportsExtendedXR10Formats { return NO; }
+
+static BOOL
+alioth_memoryless_targets(void)
+{
+	static dispatch_once_t once;
+	static BOOL yes = YES;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "metal_memoryless=0") != NULL) {
+			yes = NO;
+			rw_print("metal_memoryless=0: -supportsMemorylessRenderTargets answers NO\n");
+		}
+	});
+	return yes;
+}
+
+- (BOOL)supportsMemorylessRenderTargets { return alioth_memoryless_targets(); }
+
+/*
  * One sample, STILL -- and this one needs its reason written down, because it is now the
  * narrower statement of the two this driver could make.
  *
@@ -6214,6 +6253,7 @@ alioth_clear_semaphore_debt(id commandBuffer)
 	NSMutableArray *_order;              /* (the K40's) buffers enqueued and not yet run, in enqueue order */
 	BOOL _draining;                      /* (the K40's) a thread is running them (-aliothCommitInOrder:) */
 	dispatch_queue_t _runQueue;          /* (the K40's, 11-17) metal_run_thread=1: where they run instead */
+	dispatch_queue_t _submissionQueue;   /* (12-06) -setSubmissionQueue:'s, kept and not submitted from */
 }
 
 - (instancetype)initWithAliothDevice:(AliothMetalDevice *)device descriptor:(id)descriptor
@@ -6392,6 +6432,50 @@ alioth_clear_semaphore_debt(id commandBuffer)
 	return ivar != NULL ? (dispatch_queue_t)object_getIvar(self, ivar) : _completionQueue;
 }
 
+/*
+ * (2026-12-06, R-9 G2) -setSubmissionQueue: is the third queue CoreAnimation's new_metal_context hands a
+ * command queue (com.apple.coreanimation.mtl_submission), after the priorities and -setCompletionQueue:. Apple's base
+ * (-[_MTLCommandQueue setSubmissionQueue:], 0x181a42bfc) is not bookkeeping either: it cancels the queue's
+ * _commandQueueEventSource, puts the given queue in place of _commandQueueDispatch and makes a new event source on it
+ * whose handler runs -_submitAvailableCommandBuffers -- the submission machinery of Apple's -commit, which no buffer of
+ * this driver goes through (they run on -aliothRunQueue, in enqueue order: -aliothCommitInOrder:). So the queue is kept,
+ * said once, and nothing is submitted from it; Apple's ivars stay as -initWithDevice:descriptor: made them. No getter:
+ * _MTLCommandQueue has none, and QuartzCore sends none.
+ */
+- (void)setSubmissionQueue:(dispatch_queue_t)queue
+{
+	@synchronized (self) {
+		if (queue != _submissionQueue) {
+			[queue retain];
+			[_submissionQueue release];
+			_submissionQueue = queue;
+		}
+	}
+	RW_ONCE("a submission queue was named for a command queue; kept, not used: this driver's command buffers run "
+		"on its own serial queue, in enqueue order\n");
+}
+
+/*
+ * (2026-12-06, R-9 G1) -[_MTLCommandQueue submitCommandBuffer:] (0x181a35664) dispatch_syncs onto _commandQueueDispatch
+ * and submits what Apple's -commitCommandBuffer:wake: left in _pendingQueue, which for this driver's buffers is nothing.
+ * Its two senders in Metal, -[_MTLCommandBuffer commitAndWaitUntilSubmitted] and its ...WithDeadline:, are answered by
+ * AliothMetalCommandBuffer now; anything else that sends it gets this driver's meaning: the buffer's run waited for, and
+ * YES when it was committed (an uncommitted buffer is not submitted, and waiting for it would be for ever).
+ */
+- (BOOL)submitCommandBuffer:(id)buffer
+{
+	if (![buffer isKindOfClass:[AliothMetalCommandBuffer class]]) {
+		RW_ONCE("-submitCommandBuffer: with a command buffer that is not this driver's (%s): NO\n",
+			buffer != nil ? class_getName(object_getClass(buffer)) : "nil");
+		return NO;
+	}
+	if (![(AliothMetalCommandBuffer *)buffer aliothCommitted]) {
+		return NO;
+	}
+	[buffer waitUntilScheduled];
+	return YES;
+}
+
 /* (the K40's) One serial queue per command queue, made when first wanted: its buffers' GPU waits and completed
  * handlers run there one after another, which is Metal's promise -- a queue's buffers complete in commit order. */
 - (dispatch_queue_t)aliothWaitQueue
@@ -6516,6 +6600,7 @@ alioth_run_thread(void)
 	 * -[_MTLCommandQueue dealloc], and releasing it twice would be worse than leaking
 	 * one dispatch queue in the Metal where that dealloc does not. */
 	[_completionQueue release];
+	[_submissionQueue release];
 	if (_waitQueue != nil) {
 		dispatch_release(_waitQueue);
 	}
@@ -6566,6 +6651,20 @@ enum {
 	RW_CB_COMPLETED    = 4,
 	RW_CB_ERROR        = 5,
 };
+
+/*
+ * (2026-12-06, R-9 S0) ca_metal=1, this device in backboardd's compositor (the end of this file). Armed once the device is
+ * registered there, and only there: then -commit counts command buffers, which is how the strike file learns that the
+ * compositor works, and -commitAndWaitUntilSubmitted bounds its wait, which turns a hang into a strike.
+ */
+#define CA_METAL_STRIKES        "/private/var/tmp/ca_metal.strikes"
+#define CA_METAL_STRIKE_LIMIT   2       /* at this many, not registered: OpenGL ES */
+#define CA_METAL_ALIVE_S        30      /* the strikes are cleared after this long alive ... */
+#define CA_METAL_ALIVE_BUFFERS  300     /* ... and this many command buffers committed */
+#define CA_METAL_HANG_S         10      /* a compositor's buffer not run after this long: abort, a strike */
+static BOOL alioth_ca_metal_armed;
+static uint64_t alioth_ca_metal_buffers;
+static void alioth_ca_metal_hung(void) __attribute__((noreturn));
 
 @implementation AliothMetalCommandBuffer {
 	AliothMetalCommandQueue *_queue;
@@ -7242,6 +7341,9 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 	}
 	_committed = YES;
 	_status = RW_CB_COMMITTED;
+	if (alioth_ca_metal_armed) {
+		__atomic_add_fetch(&alioth_ca_metal_buffers, 1, __ATOMIC_RELAXED);     /* (12-06: ca_metal=1's count) */
+	}
 	[_queue aliothCommitInOrder:self];
 }
 
@@ -8164,6 +8266,40 @@ alioth_tile_skip_any(void)
 	if (_committed && !_ran) {
 		dispatch_group_wait(_ranGroup, DISPATCH_TIME_FOREVER);
 	}
+}
+
+/*
+ * (2026-12-06, R-9 G1) -commitAndWaitUntilSubmitted (<MTLCommandBufferSPI>; a BOOL, the byte -submitCommandBuffer:'s
+ * block leaves). CoreAnimation's MetalContext::flush(true) sends it at every flush that waits -- most frames of a Metal
+ * compositor -- and only when it answers NO falls back to -waitUntilScheduled. Apple's base (-[_MTLCommandBuffer commitAndWaitUntilSubmitted],
+ * 0x181a362f4) is [self commit] and then [_queue submitCommandBuffer:self]: a dispatch_sync onto the queue's
+ * _commandQueueDispatch and a walk of Apple's _pendingQueue, which this driver's -commit never fills -- Apple's queue
+ * machinery on our queue, answering a BOOL about work it never saw. Here it is what the name says, by this driver's
+ * own road: -commit, then the buffer's run waited for exactly as -waitUntilScheduled waits for it (its work handed to the
+ * kernel, in the queue's enqueue order), so that the IOMFB swap CoreAnimation queues next cannot overtake the frame
+ * (R-9 risk 2). YES: submitted -- a buffer that failed has run too, and -status / -error say how.
+ *
+ * With ca_metal=1 in backboardd the wait is bounded: a buffer not run after CA_METAL_HANG_S ends the process, so that
+ * a compositor hung here counts as a strike like a crash, instead of a frozen screen that never would.
+ */
+- (BOOL)commitAndWaitUntilSubmitted
+{
+	[self commit];
+	if (alioth_ca_metal_armed && _committed && !_ran &&
+	    dispatch_group_wait(_ranGroup, dispatch_time(DISPATCH_TIME_NOW, (int64_t)CA_METAL_HANG_S * (int64_t)NSEC_PER_SEC)) != 0) {
+		alioth_ca_metal_hung();
+	}
+	[self waitUntilScheduled];
+	return YES;
+}
+
+/* (2026-12-06) Its deadline twin (0x181b1ecd4: -commitWithDeadline:, then the same -submitCommandBuffer:), the same way;
+ * QuartzCore does not send it, Apple's base would run the same queue machinery for whoever does. */
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(NSUInteger)deadline
+{
+	[self commitWithDeadline:deadline];
+	[self waitUntilScheduled];
+	return YES;
 }
 
 /* (the K40's) Metal's base class answered 0 for all four (System Check metal.api, 11-09); engines time their GPU
@@ -11631,4 +11767,223 @@ ensure_function_encoder(void)
 			    (IMP)rw_function_argument_encoder, "@@:Q");
 	class_replaceMethod(fn, sel_getUid("newArgumentEncoderWithBufferIndex:reflection:"),
 			    (IMP)rw_function_argument_encoder_reflection, "@@:Q^@");
+}
+
+/*
+ * ---- (2026-12-06, R-9 S0) boot-arg ca_metal=1: this device inside backboardd, for CoreAnimation's Metal compositor ----
+ *
+ * CoreAnimation composites with Metal whenever its process has a Metal device, and with OpenGL ES only when
+ * MTLCreateSystemDefaultDevice() answers nil (CA::WindowServer::EAGLServer::renderer(); CA_ENABLE_OGL is 1 by default).
+ * Once its Metal context is made there is no way back inside CA: its asserts and abort_with_payload end the process
+ * (R-9 section 1). So "backboardd on Metal" is this device registered there before EAGLServer is made -- the way
+ * libhakios.ui registers it in an application, inject_ui.c metal_for_allowed() -- and "back to OpenGL ES" is not
+ * registering it.
+ *
+ * Off by default. The constructor below does it when this library is loaded into backboardd and the boot-arg is there;
+ * in any other process, or without the boot-arg, it returns at once and says nothing. Nothing loads this library into
+ * backboardd by itself: libhakios.dylib's backboardd branch has to dlopen it when ca_metal=1 is given (before
+ * opengl_es(), so the GL library still loads for the fallback), or build.sh's INJECT name backboardd for it.
+ *
+ * THE STRIKES. A crash of the compositor is a black screen until launchd has started backboardd again; a Metal
+ * compositor that crashed at every start would be a black screen for good. So a registration is counted BEFORE it is
+ * tried, in CA_METAL_STRIKES (one number; init.c empties /private/var/tmp at every boot, so it is this boot's count), and
+ * cleared only once the compositor has shown that it works: CA_METAL_ALIVE_S alive and CA_METAL_ALIVE_BUFFERS command
+ * buffers committed on this device (a still screen keeps the strike until enough frames came). At CA_METAL_STRIKE_LIMIT
+ * the device is not registered and CA takes OpenGL ES by itself -- a crash loop costs at most two starts of black
+ * (R-9 S2 a). A strike that cannot be written is a registration not made: never Metal without the count that brings
+ * the screen back. A start that failed cleanly (no device, no compiler library) takes its strike back. Deleting the
+ * file, or a reboot, tries Metal again.
+ *
+ * THE HANG. A compositor waiting for ever is not a crash and would never count: -commitAndWaitUntilSubmitted, sent at
+ * every flush that waits, aborts backboardd when its buffer has not run after CA_METAL_HANG_S -- a strike like any crash
+ * (the part of R-9 S2 b that is inside this driver; a hang elsewhere still needs the render_update watchdog).
+ *
+ * Every decision is one "ca_metal=1: ..." line (aliothmetal[backboardd PID]), for the round script to grep.
+ */
+
+/* this boot's strikes; a file that is there and cannot be read or holds no number counts as the limit (the safe side) */
+static int
+alioth_ca_metal_strikes(void)
+{
+	char text[24] = "", *end;
+	int fd = open(CA_METAL_STRIKES, O_RDONLY);
+	ssize_t got;
+	long n;
+
+	if (fd < 0) {
+		return errno == ENOENT ? 0 : CA_METAL_STRIKE_LIMIT;
+	}
+	got = read(fd, text, sizeof(text) - 1);
+	close(fd);
+	text[got > 0 ? got : 0] = '\0';
+	n = strtol(text, &end, 10);
+	if (end == text || n < 0) {
+		return CA_METAL_STRIKE_LIMIT;
+	}
+	return n > 1000 ? 1000 : (int)n;
+}
+
+/* written whole or not at all (a new file renamed over the old: a crash mid-write leaves the old count); 0 removes it.
+ * NO with errno set. O_EXCL: /private/var/tmp is everyone's, and a link left there is not followed. */
+static BOOL
+alioth_ca_metal_set_strikes(int strikes)
+{
+	char text[24];
+	int fd, n, saved;
+	BOOL ok;
+
+	if (strikes <= 0) {
+		return unlink(CA_METAL_STRIKES) == 0 || errno == ENOENT;
+	}
+	n = snprintf(text, sizeof(text), "%d\n", strikes);
+	(void)unlink(CA_METAL_STRIKES ".new");
+	if ((fd = open(CA_METAL_STRIKES ".new", O_WRONLY | O_CREAT | O_EXCL, 0644)) < 0) {
+		return NO;
+	}
+	ok = write(fd, text, (size_t)n) == n;
+	if (close(fd) != 0) {
+		ok = NO;
+	}
+	if (ok && rename(CA_METAL_STRIKES ".new", CA_METAL_STRIKES) == 0) {
+		return YES;
+	}
+	saved = errno;
+	(void)unlink(CA_METAL_STRIKES ".new");
+	errno = saved;
+	return NO;
+}
+
+static void
+alioth_ca_metal_hung(void)
+{
+	rw_print("ca_metal=1: a command buffer of the compositor had not run %d s after -commitAndWaitUntilSubmitted: "
+	         "backboardd is ended (abort) so that the hang counts as a strike (" CA_METAL_STRIKES ")\n",
+	         CA_METAL_HANG_S);
+	abort();
+}
+
+/* the strikes cleared once the compositor works: first asked after CA_METAL_ALIVE_S, then every 5 s until enough
+ * command buffers were committed */
+static void
+alioth_ca_metal_watch(void)
+{
+	static dispatch_source_t timer;
+
+	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+	if (timer == NULL) {
+		rw_print("ca_metal=1: no timer to clear the strikes with: this start's strike stays\n");
+		return;
+	}
+	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)CA_METAL_ALIVE_S * (int64_t)NSEC_PER_SEC),
+	    5ull * NSEC_PER_SEC, NSEC_PER_SEC);
+	dispatch_source_set_event_handler(timer, ^{
+		static BOOL waiting_said;
+		uint64_t buffers = __atomic_load_n(&alioth_ca_metal_buffers, __ATOMIC_RELAXED);
+
+		if (buffers < CA_METAL_ALIVE_BUFFERS) {
+			if (!waiting_said) {
+				waiting_said = YES;
+				rw_print("ca_metal=1: %d s alive, %llu command buffers so far: the strike stays until %d\n",
+				         CA_METAL_ALIVE_S, (unsigned long long)buffers, CA_METAL_ALIVE_BUFFERS);
+			}
+			return;
+		}
+		if (alioth_ca_metal_set_strikes(0)) {
+			rw_print("ca_metal=1: the compositor runs on Metal (%llu command buffers, %d s or more): strikes cleared\n",
+			         (unsigned long long)buffers, CA_METAL_ALIVE_S);
+		} else {
+			rw_print("ca_metal=1: the strikes could not be cleared (%s): the next start of backboardd counts on\n",
+			         strerror(errno));
+		}
+		dispatch_source_cancel(timer);
+	});
+	dispatch_resume(timer);
+}
+
+static void
+alioth_ca_metal_register(void)
+{
+	void (*add)(id) = (void (*)(id))dlsym(RTLD_DEFAULT, "MTLAddDevice");
+	int strikes = alioth_ca_metal_strikes();
+	io_service_t service;
+	AliothMetalDevice *device;
+	id found;
+
+	if (strikes >= CA_METAL_STRIKE_LIMIT) {
+		rw_print("ca_metal=1: %d strikes in " CA_METAL_STRIKES " (starts of the compositor on Metal that crashed or "
+		         "hung this boot): NOT registered, CoreAnimation composites with OpenGL ES; remove the file or reboot "
+		         "to try Metal again\n", strikes);
+		return;
+	}
+	if (add == NULL) {
+		rw_print("ca_metal=1: Metal has no MTLAddDevice: not registered, OpenGL ES\n");
+		return;
+	}
+	/* Metal's own discovery first: MTLAddDevice asserts the _deviceArray it makes (inject_ui.c says how that was
+	 * learnt), and a device Metal found by itself is left alone */
+	found = MTLCreateSystemDefaultDevice();
+	if (found != nil) {
+		[found release];
+		rw_print("ca_metal=1: Metal has a device of its own here already; nothing added\n");
+		return;
+	}
+	if ((service = IOServiceGetMatchingService(0, IOServiceMatching("IOAcceleratorES"))) == IO_OBJECT_NULL) {
+		rw_print("ca_metal=1: no IOAcceleratorES service to hand the device: not registered, OpenGL ES\n");
+		return;
+	}
+	/* the strike first: from here on a crash -- the device's own start included, its GPU client and Mesa's screen --
+	 * is counted */
+	if (!alioth_ca_metal_set_strikes(strikes + 1)) {
+		IOObjectRelease(service);
+		rw_print("ca_metal=1: the strike could not be written to " CA_METAL_STRIKES " (%s): NOT registered -- never "
+		         "Metal in the compositor without the count that brings OpenGL ES back\n", strerror(errno));
+		return;
+	}
+	device = [[AliothMetalDevice alloc] initWithAcceleratorPort:service];
+	IOObjectRelease(service);       /* (the device keeps its own reference) */
+	if (device == nil || [device mesaDevice] == NULL) {
+		/* without the compiler library every pipeline CA asks for would be refused, and CA ends its process on a
+		 * pipeline it does not get (create_pipeline_state's abort_with_payload) */
+		rw_print("ca_metal=1: %s: not registered, OpenGL ES (the strike taken back)\n", device == nil ?
+		         "the device would not start (-initWithAcceleratorPort: gave nil)" :
+		         "the device has no compiler library (libhakios.air, a started GPU)");
+		[device release];
+		(void)alioth_ca_metal_set_strikes(strikes);
+		return;
+	}
+	/* CoreAnimation's own switches for this compositor (R-9 section 1), read from the environment first -- unless
+	 * caenv= already named them: the precompiled-pipeline lookup skipped (its 5 MB of pipelines.desc + functions hold
+	 * no pipeline for this GPU), and tile shaders off as well as answered NO */
+	setenv("CA_DISABLE_PRECOMPILED_PIPELINES", "1", 0);
+	setenv("CA_DISABLE_TILE_SHADERS", "1", 0);
+	add(device);                    /* (kept for the process's life, as in an application) */
+	alioth_ca_metal_armed = YES;
+	alioth_ca_metal_watch();
+	rw_print("ca_metal=1: the port's Metal device is registered in backboardd before its compositor starts -- strike "
+	         "%d of %d (" CA_METAL_STRIKES "), cleared after %d s and %d command buffers\n", strikes + 1,
+	         CA_METAL_STRIKE_LIMIT, CA_METAL_ALIVE_S, CA_METAL_ALIVE_BUFFERS);
+}
+
+__attribute__((constructor))
+static void
+alioth_ca_metal_backboardd(void)
+{
+	char args[1024] = "";
+	size_t len = sizeof(args) - 1;
+	const char *name = getprogname(), *at;
+
+	if (name == NULL || strcmp(name, "backboardd") != 0 || sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+		return;
+	}
+	for (at = args; (at = strstr(at, "ca_metal=1")) != NULL; at += strlen("ca_metal=1")) {
+		if ((at == args || at[-1] == ' ') && (at[10] == '\0' || at[10] == ' ')) {
+			break;
+		}
+	}
+	if (at == NULL) {
+		return;                 /* (off, the default: nothing done, nothing said) */
+	}
+	@autoreleasepool {
+		alioth_ca_metal_register();
+	}
 }

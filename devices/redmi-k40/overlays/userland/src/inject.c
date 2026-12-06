@@ -1220,7 +1220,11 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 
 		CFNumberGetValue(value, kCFNumberIntType, &mode);
 		if (mode != touch_mode) {
+			/* (12-06) for the kernel's touch_dark_stop: no touch wanted at all (0xff) or not */
+			uint32_t idle = (mode & 0xff) == TOUCH_MODE_OFF;
+
 			say("hakios: input: touch detection mode %#x\n", mode);
+			(void)sysctlbyname("kern.hakios.touch_dark_idle", NULL, NULL, &idle, sizeof(idle));
 		}
 		touch_mode = mode;
 	}
@@ -2568,6 +2572,18 @@ hakios_init(void)
 				setenv(setting, equals + 1, 1);
 				say("hakios: caenv: %s=%s for the window server\n", setting, equals + 1);
 			}
+		}
+		/*
+		 * (2026-12-06, work/notes/system-metal-1206.md stage S2) Boot-arg ca_metal=1: the port's Metal driver loaded
+		 * into the window server before CoreAnimation starts -- its own constructor decides (a strike counter in
+		 * /private/var/tmp/ca_metal.strikes: after two failed starts it registers nothing and CoreAnimation stays on
+		 * OpenGL ES, as without the boot-arg). Off by default: OpenGL ES, as before.
+		 */
+		if (boot_word(arguments, "ca_metal=1")) {
+			void *metal = dlopen("/redwood/lib/libhakios.metal.dylib", RTLD_NOW);
+
+			say("hakios: ca_metal=1: the Metal driver %s\n", metal != NULL ? "loaded into the window server" :
+			    "NOT loaded (an image without METAL=1?): OpenGL ES");
 		}
 		opengl_es();
 		window_server_fixes();
