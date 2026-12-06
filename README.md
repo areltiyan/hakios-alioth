@@ -117,7 +117,7 @@ One file name is hidden.
 </p>
 
 Cellular through the K40's external SDX55 modem -- a SIM, 4G and mobile data -- on a contributor's own K40, with
-their port built on kit-v1.7.2 (port and screenshots by `Otávio Henrique` (@otaviomoraiis on Telegram),
+their port built on kit-v1.7.2 (port and screenshots by `Otávio Henrique` ([@otaviomoraiis](https://t.me/otaviomoraiis) on Telegram),
 2026-12-03). Merged into this repository on 2026-12-05, off by default. On our phone, which has no SIM, its first
 run brought the modem up and connected iOS's CommCenter to it; a modem fault on the first data channel was
 recovered by restarting the modem. Calls, SMS and mobile data with a SIM are not tried here yet. The device
@@ -213,7 +213,7 @@ Each item has been checked on the phone.
 | Modem and GPS | The external Snapdragon X55 modem is booted by the kernel over PCIe (MHI, Sahara, QRTR, QMI). GPS, BeiDou, GLONASS, Galileo and QZSS fixes go into iOS's location services, for every app; with assistance (network time, XTRA orbits, a Wi-Fi position) the first fix comes in 41–63 s. About shows the IMEI; Settings has its Cellular row. The cellular code (a community port, above) is merged, off by default; no SIM in our phone |
 | Input | Touch screen with multitouch, power and volume buttons, vibration; Tap to Wake as on an iPhone (off by default here). Replacement (non-original) screens are best effort: one with a FocalTech touch part works with [`touch_crc0=1`](docs/alioth/boot-args.md) |
 | Sound | Speakers (CS35L41), microphone (Voice Memos records) |
-| Wi-Fi | Joins the network configured at build time, 5 GHz preferred; networks can also be chosen and switched in Settings > Wi-Fi (scan, password, switch: SunStarJ's work), and a package can be built with no network in it (`wifi_file=0`) |
+| Wi-Fi | Joins the network configured at build time, 5 GHz preferred; networks can also be chosen and switched in Settings > Wi-Fi (scan, password, switch: [SunStarJ](https://github.com/SunStarJ)'s work), and a package can be built with no network in it (`wifi_file=0`) |
 | Bluetooth | Discoverable, scan, pairing, Bluetooth audio to speakers and headphones; Bluetooth LE keyboards and mice (pairing, typing, the pointer, their battery level) |
 | Cameras | Camera.app preview and photos: the main camera (IMX582, autofocus) and the front one (S5K3T2); the ultra-wide (IMX355) or the macro (S5K5E9) as the back camera instead, chosen at boot |
 | Flashlight | From Control Center |
@@ -337,8 +337,12 @@ in to an Apple account is not possible and not a goal.
 (the first boot package for this phone, which this started from), FFT-infra's QcomXnuUsbDebug (the USB device driver)
 and [Mesa](https://mesa3d.org/) (freedreno).
 
-Cellular on this phone: `Otávio Henrique` (@otaviomoraiis on Telegram), whose SDX55 port (on kit-v1.7.2, from the
-Mi 10 / Mi 10S cellular bridge) is being merged here, the screenshots above included.
+Cellular on this phone: `Otávio Henrique` ([@otaviomoraiis](https://t.me/otaviomoraiis) on Telegram), whose SDX55 port (on kit-v1.7.2, from the
+Mi 10 / Mi 10S cellular bridge) is merged here (2026-12-05, off by default), the screenshots above included.
 
-Touch on a replacement screen with a FocalTech part: @areltiyan, who found that its reports carry 00 00 where the
-CRC belongs and wrote the fix (`touch_crc0`, issue #4).
+Touch on a replacement screen with a FocalTech part: [@areltiyan](https://github.com/areltiyan), who found that its reports carry 00 00 where the
+CRC belongs and wrote the fix (`touch_crc0`, [issue #4](https://github.com/xiongnemo/hakios-alioth/issues/4)).
+
+Wi-Fi networks chosen and switched in Settings: [SunStarJ](https://github.com/SunStarJ).
+
+Reports that moved this port forward: [@Potato4096](https://github.com/Potato4096) ([issue #1](https://github.com/xiongnemo/hakios-alioth/issues/1): USB host mode, for a phone whose touch panel had died), [@Sucharek233](https://github.com/Sucharek233) ([issue #2](https://github.com/xiongnemo/hakios-alioth/issues/2): a mainline Linux port with a working modem, pointers for cellular) and [@jiesenx](https://github.com/jiesenx) ([issue #3](https://github.com/xiongnemo/hakios-alioth/issues/3): the first replacement FocalTech screen, whose logs got its touch working).

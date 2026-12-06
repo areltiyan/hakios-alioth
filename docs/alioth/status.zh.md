@@ -28,7 +28,7 @@ Redmi K40 / POCO F3（`alioth`，骁龙 870 / SM8250）移植在 2026 年 12 月
 | GPU | 由内核自己启动 Adreno 650：GMU、SMMU 页表、环形缓冲区、来自手机固件的 SQE 微码；370–670 MHz，每 50 ms 按 GPU 的忙碌时间选一档，向 GMU 投票。Mesa 的 freedreno 通过 msm 风格的接口使用它（显存、提交、fence、导入 IOSurface）。每个客户端有自己的 GPU 地址空间：执行某个客户端的命令前先等 GPU 空闲，再把 SMMU 上下文切到它的页表。 | 能用 |
 | 触摸、按键、振动 | FocalTech 触摸控制器，支持多点触摸；PMIC 的电源键和音量键；振动马达。面板睡眠时触摸按 iOS 的「轻点唤醒」处理（`touch_wake=3`，2026-12-05 起默认）：设置关着什么都不做，开着轻点一下唤醒 | 能用 |
 | 声音 | 启动音频 DSP 并通过 APR 控制；两颗 CS35L41 功放；WCD938x 编解码器的麦克风走 SoundWire | 能用 |
-| Wi-Fi | PCIe 和 MHI 连接高通 Wi-Fi 芯片，加载其固件，Linux 的 ath11k 跑在兼容层上；能连接 WPA2 网络，优先 5 GHz；「设置」通过 iOS 自己的 wifid 扫描、连接、切换网络（SunStarJ） | 能用 |
+| Wi-Fi | PCIe 和 MHI 连接高通 Wi-Fi 芯片，加载其固件，Linux 的 ath11k 跑在兼容层上；能连接 WPA2 网络，优先 5 GHz；「设置」通过 iOS 自己的 wifid 扫描、连接、切换网络（[SunStarJ](https://github.com/SunStarJ)） | 能用 |
 | 蓝牙 | 921600 波特率的 UART HCI，加载固件和 NVM；上面是 iOS 自己的 bluetoothd | 能用，包括蓝牙音频 |
 | 相机 | Titan 480 的 IFE-lite 通路写进内存，PM8008 供电；四颗传感器（IMX582 主摄、S5K3T2 前置、IMX355 超广角、S5K5E9 微距），颜色调校由 Android 的文件生成 | 能用；每次启动选一颗后置 |
 | 手电筒 | PM8150L 闪光灯模块 | 能用 |

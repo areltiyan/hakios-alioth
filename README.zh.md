@@ -108,7 +108,7 @@ App 里，这块盘已经能像 iPhone 上那样，作为单独的一项出现�
 </p>
 
 经 K40 外置的 SDX55 调制解调器上网：插 SIM 卡、4G、蜂窝数据。这是一位社区开发者在他自己的 K40 上，用基于
-kit-v1.7.2 做的移植跑出来的（移植和截图都来自 `Otávio Henrique` (@otaviomoraiis on Telegram)，2026-12-03）。2026-12-05 已经合并进本仓库，默认关闭。我们的手机没有 SIM 卡，
+kit-v1.7.2 做的移植跑出来的（移植和截图都来自 `Otávio Henrique` ([@otaviomoraiis](https://t.me/otaviomoraiis) on Telegram)，2026-12-03）。2026-12-05 已经合并进本仓库，默认关闭。我们的手机没有 SIM 卡，
 第一次运行时基带正常启动，iOS 的 CommCenter 接上了它；第一次打开数据通道时基带出过一次错，重启基带后恢复。插 SIM 卡的
 通话、短信和蜂窝数据在我们这边还没测。关于本机里的设备标识已涂黑。
 
@@ -197,7 +197,7 @@ GLONASS、Galileo、QZSS）和各自的信号强度、它的定位结果，以�
 | 基带和 GPS | 外置的骁龙 X55 基带开机由内核通过 PCIe 启动（MHI、Sahara、QRTR、QMI）。GPS、北斗、GLONASS、Galileo、QZSS 定位交给 iOS 的定位服务，所有 App 都能用；辅助定位（网络时间、XTRA 星历、Wi-Fi 粗定位）下第一次定位 41–63 秒。「关于本机」显示 IMEI，设置里有「蜂窝网络」。蜂窝网络的代码（社区移植，见上）已合并，默认关闭；我们的手机没有 SIM 卡 |
 | 输入 | 多点触摸、电源键和音量键、振动；和 iPhone 一样的「轻点唤醒」（这里默认关闭）。换过的（非原装）屏幕只能尽力支持：带 FocalTech 触摸芯片的一种加 [`touch_crc0=1`](docs/alioth/boot-args.zh.md) 能用 |
 | 声音 | 扬声器（CS35L41）、麦克风（语音备忘录能录音） |
-| Wi-Fi | 自动连接构建时写入的网络，优先 5 GHz；也可以在「设置 → Wi-Fi」里选网络、输入密码、切换（SunStarJ 做的），打包时也可以不写入任何网络（`wifi_file=0`） |
+| Wi-Fi | 自动连接构建时写入的网络，优先 5 GHz；也可以在「设置 → Wi-Fi」里选网络、输入密码、切换（[SunStarJ](https://github.com/SunStarJ) 做的），打包时也可以不写入任何网络（`wifi_file=0`） |
 | 蓝牙 | 可被发现、搜索、配对，蓝牙音频可输出到音箱和耳机；蓝牙 LE 键盘和鼠标（配对、打字、指针、电量） |
 | 相机 | 相机 App 预览和拍照：主摄（IMX582，自动对焦）和前置（S5K3T2）；也可以在启动时改用超广角（IMX355）或微距（S5K5E9）当后置 |
 | 手电筒 | 从控制中心打开 |
@@ -305,8 +305,12 @@ IMEI、Wi-Fi 名称和密码、蓝牙和 MAC 地址。
 [Project Silicium](https://github.com/Project-Silicium/Mu-Silicium)（UEFI 阶段）、[ios-alioth](https://github.com/MrMoxing/ios-alioth)（这台手机的第一个启动包，本项目从它起步）、
 FFT-infra 的 QcomXnuUsbDebug（USB 设备驱动）和 [Mesa](https://mesa3d.org/)（freedreno）。
 
-这台手机上的蜂窝网络：`Otávio Henrique` (@otaviomoraiis on Telegram)。他基于 kit-v1.7.2 做的 SDX55 移植（源自小米 10 /
-小米 10S 的蜂窝桥接）正在合并进本仓库，上面的截图也来自他。
+这台手机上的蜂窝网络：`Otávio Henrique` ([@otaviomoraiis](https://t.me/otaviomoraiis) on Telegram)。他基于 kit-v1.7.2 做的 SDX55 移植（源自小米 10 /
+小米 10S 的蜂窝桥接）已经合并进本仓库（2026-12-05，默认关闭），上面的截图也来自他。
 
-换过屏、带 FocalTech 触摸芯片的手机上的触摸：@areltiyan。他发现这块芯片的报告在 CRC 的位置是 00 00，并写了修复
-（`touch_crc0`，issue #4）。
+换过屏、带 FocalTech 触摸芯片的手机上的触摸：[@areltiyan](https://github.com/areltiyan)。他发现这块芯片的报告在 CRC 的位置是 00 00，并写了修复
+（`touch_crc0`，[issue #4](https://github.com/xiongnemo/hakios-alioth/issues/4)）。
+
+在「设置」里选择和切换 Wi-Fi 网络：[SunStarJ](https://github.com/SunStarJ)。
+
+推动了这个移植的报告：[@Potato4096](https://github.com/Potato4096)（[issue #1](https://github.com/xiongnemo/hakios-alioth/issues/1)：USB 主机模式，起因是一台触摸屏坏了的手机）、[@Sucharek233](https://github.com/Sucharek233)（[issue #2](https://github.com/xiongnemo/hakios-alioth/issues/2)：一个基带能用的主线 Linux 移植，蜂窝网络的线索）、[@jiesenx](https://github.com/jiesenx)（[issue #3](https://github.com/xiongnemo/hakios-alioth/issues/3)：第一块换过的 FocalTech 屏，靠他的日志让触摸能用了）。
