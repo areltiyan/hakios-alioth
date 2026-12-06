@@ -346,15 +346,19 @@ ndef_read_t2t(long long *status, unsigned long long *capacity, BOOL *empty)
 	/* (READ 03 gave pages 3-6: the data area's first 12 bytes; then 16 bytes a READ from page 7 on) */
 	NSMutableData *area = [NSMutableData dataWithBytes:(const uint8_t *)a.bytes + 4 length:12];
 
+	static uint8_t message[NDEF_MAX];
+
+	(void)off;
 	for (unsigned page = 7, reads = 0; reads < NDEF_MAX / 16; reads++) {
-		int r = ndef_t2t_find(area.bytes, MIN(area.length, bytes), &off, &msg_len, &need);
+		/* (12-06: ndef_t2t_message -- the areas Lock / Memory Control TLVs reserve inside the data area left out) */
+		int r = ndef_t2t_message(area.bytes, MIN(area.length, bytes), message, sizeof(message), &msg_len, &need);
 
 		if (r == NDEF_OK) {
 			if (msg_len == 0) {
 				*empty = YES;
 				return nil;
 			}
-			return [area subdataWithRange:NSMakeRange(off, msg_len)];
+			return [NSData dataWithBytes:message length:msg_len];
 		}
 		if (r == NDEF_NONE) {
 			*empty = YES;           /* formatted (a CC), no NDEF TLV before the terminator */
@@ -470,20 +474,47 @@ ndef_read_t4t(long long *status, unsigned long long *capacity, BOOL *empty)
 static NSData *
 ndef_read_t3t(const struct hakios_nfc_card *c, long long *status, unsigned long long *capacity, BOOL *empty)
 {
-	uint8_t request[9] = { 0x0c };
+	uint8_t request[9] = { 0x0c }, idm[8];
 	struct ndef_t3t_attr attr;
 	NSData *a;
 
-	/* NDEF lives in system 12FC: as system 0 here (FeliCa Lite-S); a card that has it further down is not read */
+	/* NDEF lives in system 12FC: system 0 on a FeliCa Lite-S (the activated IDm is its); further down a card's list, its
+	   own IDm is asked with a Polling for system code 12FC sent as a command (12-06; whether the chip passes a Polling
+	   as data is not known yet -- if not, such a card is simply not read) */
 	memcpy(request + 1, c->id, 8);
+	memcpy(idm, c->id, 8);
 	a = exchange(request, sizeof(request), NULL);           /* Request System Code: 0D IDm n codes... */
-	if (a.length < 12 || ((const uint8_t *)a.bytes)[0] != 0x0d || ((const uint8_t *)a.bytes)[10] != 0x12 ||
-	    ((const uint8_t *)a.bytes)[11] != 0xfc) {
+	if (a.length < 12 || ((const uint8_t *)a.bytes)[0] != 0x0d) {
 		return nil;
+	}
+	{
+		const uint8_t *s = a.bytes;
+		unsigned n = s[9], found = 0;
+
+		for (unsigned i = 0; i < n && 10 + 2 * i + 1 < a.length; i++) {
+			if (s[10 + 2 * i] == 0x12 && s[11 + 2 * i] == 0xfc) {
+				found = i + 1;
+				break;
+			}
+		}
+		if (found == 0) {
+			return nil;                             /* no NDEF system */
+		}
+		if (found > 1) {
+			static const uint8_t polling[] = { 0x00, 0x12, 0xfc, 0x00, 0x00 };   /* Polling: SC 12FC, RC 0, TSN 0 */
+			NSData *p = exchange(polling, sizeof(polling), NULL);
+
+			if (p.length < 17 || ((const uint8_t *)p.bytes)[0] != 0x01) {
+				say("NDEF: the card has system 12FC as its system %u, and a Polling for it was not answered: not read",
+				    found);
+				return nil;
+			}
+			memcpy(idm, (const uint8_t *)p.bytes + 1, 8);
+		}
 	}
 	uint8_t read0[16] = { 0x06 };
 
-	memcpy(read0 + 1, c->id, 8);
+	memcpy(read0 + 1, idm, 8);
 	memcpy(read0 + 9, (const uint8_t[]){ 0x01, 0x0b, 0x00, 0x01, 0x80, 0x00 }, 6);   /* service 000B, block 0 */
 	a = exchange(read0, 15, NULL);
 	if (a.length < 12 + 16 || ((const uint8_t *)a.bytes)[0] != 0x07 || ((const uint8_t *)a.bytes)[9] != 0 ||
@@ -507,7 +538,7 @@ ndef_read_t3t(const struct hakios_nfc_card *c, long long *status, unsigned long 
 		unsigned k = MIN(per, blocks - b + 1), n = 0;
 		uint8_t cmd[13 + 3 * 4] = { 0x06 };
 
-		memcpy(cmd + 1, c->id, 8);
+		memcpy(cmd + 1, idm, 8);
 		cmd[9] = 0x01, cmd[10] = 0x0b, cmd[11] = 0x00, cmd[12] = (uint8_t)k;
 		n = 13;
 		for (unsigned i = 0; i < k; i++) {

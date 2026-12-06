@@ -154,6 +154,104 @@ ndef_t2t_find(const uint8_t *data, size_t len, size_t *off, size_t *msg_len, siz
 	return NDEF_NONE;
 }
 
+/* a Lock / Memory Control TLV's value: the area it reserves, as offsets in the data area (from page 4) */
+static void
+t2t_control_area(const uint8_t v[3], int lock, size_t *start, size_t *size)
+{
+	size_t page = v[0] >> 4, offset = v[0] & 0x0f, bytes_per_page = (size_t)1 << (v[2] & 0x0f);
+	size_t addr = page * bytes_per_page + offset;   /* from the tag's byte 0 */
+
+	*size = lock ? ((size_t)(v[1] == 0 ? 256 : v[1]) + 7) / 8 : (size_t)(v[1] == 0 ? 256 : v[1]);
+	*start = addr >= 16 ? addr - 16 : 0;
+	if (addr < 16) {
+		*size = addr + *size > 16 ? addr + *size - 16 : 0;
+	}
+}
+
+int
+ndef_t2t_message(const uint8_t *data, size_t len, uint8_t *out, size_t cap, size_t *out_len, size_t *need)
+{
+	size_t at = 0, rs[8], rn[8];
+	int areas = 0;
+
+	*need = 0;
+	*out_len = 0;
+	while (at < len) {
+		uint8_t t = data[at];
+		size_t l;
+
+		if (t == 0x00) {
+			at++;
+			continue;
+		}
+		if (t == 0xFE) {
+			return NDEF_NONE;
+		}
+		if (at + 1 >= len) {
+			*need = at + 2;
+			return NDEF_SHORT;
+		}
+		if (data[at + 1] == 0xFF) {
+			if (at + 3 >= len) {
+				*need = at + 4;
+				return NDEF_SHORT;
+			}
+			l = (size_t)data[at + 2] << 8 | data[at + 3];
+			at += 4;
+		} else {
+			l = data[at + 1];
+			at += 2;
+		}
+		if (t == 0x01 || t == 0x02) {
+			if (l != 3) {
+				return NDEF_BAD;
+			}
+			if (len - at < 3) {
+				*need = at + 3;
+				return NDEF_SHORT;
+			}
+			if (areas < 8) {
+				t2t_control_area(data + at, t == 0x01, &rs[areas], &rn[areas]);
+				areas++;
+			}
+			at += 3;
+			continue;
+		}
+		if (t == 0xFD) {
+			if (len - at < l) {
+				*need = at + l;
+				return NDEF_SHORT;
+			}
+			at += l;
+			continue;
+		}
+		if (t != 0x03) {
+			return NDEF_BAD;
+		}
+		/* the message: l bytes from `at', the reserved areas skipped */
+		if (l > cap) {
+			return NDEF_BAD;
+		}
+		for (size_t i = at, got = 0; got < l; i++) {
+			int reserved = 0;
+
+			for (int k = 0; k < areas && !reserved; k++) {
+				reserved = i >= rs[k] && i - rs[k] < rn[k];
+			}
+			if (i >= len) {
+				*need = i + (l - got);
+				return NDEF_SHORT;
+			}
+			if (!reserved) {
+				out[got++] = data[i];
+			}
+		}
+		*out_len = l;
+		return NDEF_OK;
+	}
+	return NDEF_NONE;
+}
+
 int
 ndef_t3t_attr(const uint8_t blk[16], struct ndef_t3t_attr *out)
 {

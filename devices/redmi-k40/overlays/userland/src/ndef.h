@@ -55,6 +55,13 @@ int ndef_t2t_cc(const uint8_t cc[4], size_t *data_bytes, bool *readable, bool *w
  * the bytes from page 4 that hold the whole message; NDEF_NONE at a terminator TLV or the end without one. */
 int ndef_t2t_find(const uint8_t *data, size_t len, size_t *off, size_t *msg_len, size_t *need);
 
+/* Type 2: the NDEF message's bytes copied to OUT (at most CAP), the areas the Lock Control and Memory Control TLVs
+ * reserve inside the data area left out (a tag that keeps its dynamic lock bytes or a reserved area among its data --
+ * NTAG21x / Ultralight keep theirs after it). DATA is the data area from page 4 as far as read. NDEF_OK with *out_len
+ * (0: an empty message), NDEF_SHORT with *need = the bytes from page 4 needed, NDEF_NONE, or NDEF_BAD (also when the
+ * message does not fit CAP). */
+int ndef_t2t_message(const uint8_t *data, size_t len, uint8_t *out, size_t cap, size_t *out_len, size_t *need);
+
 /* Type 3 (FeliCa, system 0x12FC): block 0 of service 0x000B, the attribute information block. */
 struct ndef_t3t_attr {
 	uint8_t version, nbr, nbw;      /* blocks per read / per write command */
