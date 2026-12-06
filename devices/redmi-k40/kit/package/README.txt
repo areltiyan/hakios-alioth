@@ -64,8 +64,9 @@ Commands (each also takes -DryRun: it prints what it would run and sends nothing
 Logs: keep-data boots turn the kept console logs off (logsave=0), since they would be stored unencrypted too;
 "start-keep-data.bat -KeepLogs" keeps them (up to 1 GB, /private/var/log/hakios).
 After assembling a new package the DSU still holds the old system image: start-keep-data.bat notices (CRC-32) and
-boots from RAM. To use the new one: dsu.bat remove, then dsu.bat install (iOS's data is lost; an update that keeps
-it is not written yet).
+boots from RAM. To use the new one: dsu.bat update -- the loader writes the new system image into the installed DSU
+(only over the image's own place), reads it back and checks it, then the phone goes back to Android; iOS's data
+stays. (dsu.bat remove + dsu.bat install also works, and starts iOS's data from nothing.)
 
 By hand (what start.bat does), with the phone in its bootloader:
     fastboot boot boot\alioth-boot.img          the loader, in RAM; it answers "getvar product" with xnuloader

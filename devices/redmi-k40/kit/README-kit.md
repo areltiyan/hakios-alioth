@@ -93,5 +93,6 @@ Each takes `-DryRun`: it prints what it would run and sends nothing to the phone
 well; `start-keep-data.bat -KeepLogs` keeps them (up to 1 GB, `/private/var/log/hakios`).
 
 **After assembling a new package** the DSU still holds the old system image: `start-keep-data.bat` notices (CRC-32)
-and boots from RAM. To use the new one, `dsu.bat remove` and `dsu.bat install` (iOS's data is lost; an update that
-keeps it is not written yet).
+and boots from RAM. To use the new one, `dsu.bat update` (更新DSU.bat): the loader writes the new system image into the
+installed DSU, only over the image's own place, reads it back, checks it, and the phone goes back to Android; iOS's
+data stays. (`dsu.bat remove` + `dsu.bat install` also works, and starts iOS's data from nothing.)

@@ -6,8 +6,12 @@
 #   核对过 CRC-32 才用，iOS 的数据保存在 DSU 的数据区（闪存上，未加密）；DSU 有任何不对就照常从内存启动、不带数据卷参数。
 #   这种启动默认 logsave=0（控制台日志不写进数据区）；-KeepLogs 保留。
 # -DryRun：不碰手机，只打印要执行的命令（手机的回答是编的），以及改好的内核参数。
+# -UpdateDsu（dsu.ps1 update / 更新DSU.bat）：（2026-12-06）换了新版本的包以后，把这个包的 system.apfs 写进手机上已装好的
+#   DSU（loader 的 oem dsu write：只写 system_gsi 自己的范围，写完读回比对），再核对 CRC-32，然后回到 Android，不启动 iOS。
+#   iOS 的数据区不动（重装 DSU 才会清空它）。需要的 loader：12-06 以后的。
 param([string]$Serial = "", [ValidateSet("wide", "ultra", "macro")][string]$Back = "wide", [switch]$TouchExit, [switch]$NoBaseband,
-    [switch]$Persist, [switch]$KeepLogs, [switch]$DryRun)
+    [switch]$Persist, [switch]$KeepLogs, [switch]$DryRun, [switch]$UpdateDsu)
+if ($UpdateDsu) { $Persist = $true }   # (the same checks in Android: installed, disabled, the image files there)
 $Image = "alioth-boot.img"
 $Payload = "run-payload.bin"
 $SystemImage = "system.apfs"
@@ -371,6 +375,30 @@ for ($i = 0; $i -lt 40 -and -not $loaderUp; $i++) {
 if (-not $loaderUp) { throw "loader 没有起来（现在还是 bootloader 吗？）" }
 Write-Host "内存启动程序已就绪"
 
+if ($UpdateDsu) {
+    # （2026-12-06）新包的 system.apfs → 内存 → loader 写进 DSU 的 system_gsi（读回比对）→ 再从 DSU 读一遍核对 CRC-32 → 回 Android
+    if (-not $UseDsu) { throw "手机上没有可以更新的 DSU（见上面的原因）：什么都没写。先「安装DSU.bat」。" }
+    Say "把这个包的系统镜像写进手机上的 DSU（iOS 的数据区不动）"
+    $null = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "ramdisk") -TimeoutSec 30
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $null = Invoke-Tool -Exe $Fastboot -Arguments @("stage", $SystemPath) -TimeoutSec 1800
+    Write-Host ("系统镜像已传进手机内存（{0:N1} s）" -f $sw.Elapsed.TotalSeconds)
+    try {
+        $null = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "dsu", "write") -TimeoutSec 900
+    } catch {
+        throw "写进 DSU 失败：$($_.Exception.Message)`n（loader 太旧时没有 oem dsu write；写到一半失败的话，DSU 里的系统镜像不完整：再运行一次「更新DSU.bat」。iOS 的数据区没有动。）"
+    }
+    $null = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "dsu", "load", ('{0:x}' -f $SystemLength)) -TimeoutSec 120
+    $verify = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "verify") -TimeoutSec 300
+    if ($verify -notmatch 'crc32\s+([0-9a-fA-F]{1,8}),\s*(\d+)\s+bytes' -or [Convert]::ToUInt32($Matches[1], 16) -ne $ExpectedCrc -or
+        [long]$Matches[2] -ne $SystemLength) {
+        throw "写完以后从 DSU 读回来核对不上（$($verify.Trim())）：再运行一次「更新DSU.bat」。"
+    }
+    Write-Host ("DSU 里的系统镜像已更新并核对过（CRC-32 {0:x8}，{1:N1} s）。手机回到 Android；以后用「启动-保留数据.bat」。" -f $ExpectedCrc, $sw.Elapsed.TotalSeconds) -ForegroundColor Green
+    try { $null = Invoke-Tool -Exe $Fastboot -Arguments @("reboot") -TimeoutSec 30 } catch { }
+    exit 0
+}
+
 if ($UseDsu) {
     # loader 从 DSU 的 system_gsi 读入 system.apfs 的长度（oem dsu load，十六进制），再 oem verify 算它的 CRC-32，
     # 和这个包的 system.apfs.crc32 比。哪一步不对都回到下面照常的内存启动（不带任何数据卷参数）。
@@ -385,7 +413,7 @@ if ($UseDsu) {
         $gotCrc = [Convert]::ToUInt32($Matches[1], 16)
         $gotLength = [long]$Matches[2]
         if ($gotLength -ne $SystemLength -or $gotCrc -ne $ExpectedCrc) {
-            throw ("DSU 里的系统镜像和这个包的 boot\system.apfs 不一样（CRC-32 {0:x8}，应为 {1:x8}；{2} 字节，应为 {3}）。换过新版本的包？「删除DSU.bat」再「安装DSU.bat」（iOS 的数据会清空）" -f $gotCrc, $ExpectedCrc, $gotLength, $SystemLength)
+            throw ("DSU 里的系统镜像和这个包的 boot\system.apfs 不一样（CRC-32 {0:x8}，应为 {1:x8}；{2} 字节，应为 {3}）。换过新版本的包？运行「更新DSU.bat」（iOS 的数据保留）" -f $gotCrc, $ExpectedCrc, $gotLength, $SystemLength)
         }
         Write-Host ("系统镜像从 DSU 读入并核对过（CRC-32 {0:x8}），{1:N1} s" -f $gotCrc, $sw.Elapsed.TotalSeconds)
     } catch {

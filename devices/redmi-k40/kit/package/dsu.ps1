@@ -11,13 +11,15 @@
 #                                                      fast boots, iOS's data stays in RAM, nothing personal on the flash
 #   dsu.ps1 remove                                     gsi_tool wipe: the system image and iOS's data area
 #   dsu.ps1 reset-data                                 gsi_tool wipe-data: the next keep-data boot makes a new volume
+#   dsu.ps1 update                                     (12-06) after a new package: its system image written into the
+#                                                      installed DSU by the loader (start.ps1 -UpdateDsu); iOS's data kept
 #   -Yes: no questions; -Serial S: that phone; -Lang zh|en; -DryRun: nothing is sent to the phone -- the commands are
 #   printed and the phone's answers made up (a phone ready for that step)
 #
 # Privacy: iOS's data area is NOT encrypted on the flash. README.txt / 说明.txt say what that means.
 [CmdletBinding()]
 param(
-    [Parameter(Position = 0)][ValidateSet("status", "install", "remove", "reset-data")][string]$Command = "status",
+    [Parameter(Position = 0)][ValidateSet("status", "install", "remove", "reset-data", "update")][string]$Command = "status",
     [ValidateSet(16, 32, 48)][int]$DataGiB = 0,
     [switch]$SystemOnly,
     [switch]$Yes,
@@ -616,6 +618,15 @@ try {
         "install" { Invoke-Install }
         "remove" { Invoke-Remove }
         "reset-data" { Invoke-ResetData }
+        "update" {
+            # (12-06) the loader does it (oem dsu write): start.ps1 -UpdateDsu checks the DSU in Android, boots the loader,
+            # writes the package's system.apfs into system_gsi, reads it back, checks the CRC-32 and returns to Android
+            $startArgs = @("-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $Root "start.ps1"), "-UpdateDsu")
+            if ($Serial) { $startArgs += @("-Serial", $Serial) }
+            if ($DryRun) { $startArgs += "-DryRun" }
+            & powershell.exe @startArgs
+            if ($LASTEXITCODE -ne 0) { throw (L "更新 DSU 没有完成（见上面）。" "The DSU update did not finish (see above).") }
+        }
     }
     if ($DryRun) { Write-Host ""; Write-Host (L "DRY RUN：什么都没发给手机，也没写任何文件。" "DRY RUN: nothing was sent to the phone and no file was written.") -ForegroundColor Magenta }
 } catch {
