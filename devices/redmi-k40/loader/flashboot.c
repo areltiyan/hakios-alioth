@@ -463,104 +463,20 @@ ab_find(struct ab_gpt *g, uint8_t *header)
 	return 0;
 }
 
-static uint8_t ab_primary[512], ab_backup[512];
+static uint8_t ab_primary[512];
 
 /*
- * Does entry k's partition hold HackiOS's own boot image -- the UEFI with this loader, which mkxnuimg.py
- * makes with board name "HACKiOS" (an Android boot image of header version 0..2 has its name at byte 48;
- * one of version 3 or 4 has no name there at all)? Read through the same unit as the GPT.
- */
-static int
-ab_is_ours(const struct ab_gpt *g, const uint8_t *table, int k)
-{
-	static uint8_t head[4096] __attribute__((aligned(4096)));
-	uint64_t first = *(const uint64_t *)(table + k * g->esize + 32);
-	static const char want[8] = { 'H', 'A', 'C', 'K', 'i', 'O', 'S', 0 };
-
-	if (g->bs > sizeof(head) || EFI_ERROR(g->bio->read_blocks(g->bio, g->bio->media->media_id, first, g->bs, head))) {
-		return 0;
-	}
-	return memcmp(head, "ANDROID!", 8) == 0 && *(const uint32_t *)(head + 40) <= 2 && memcmp(head + 48, want, 8) == 0;
-}
-
-/*
- * Make the other slot active: exchange the A/B bytes of boot_a and boot_b, in the backup GPT and then
- * the primary one. Returns 1 when both tables were written and read back right.
+ * (2026-12-06) ab_switch_back() removed: it made the other slot active by exchanging boot_a's and boot_b's A/B bytes
+ * in the GPT -- a flags-only switch, which on 12-02 left nothing bootable until the unit's GPT was written back (this
+ * ABL moves every _a/_b pair's type GUIDs and the boot LUN with a switch). Never from the loader: the menu's
+ * "Android" says so and does nothing (work/notes/untethered-1206.md).
  */
 static int
 ab_switch_back(void)
 {
-	struct ab_gpt g, gb;
-	uint8_t *tab = ufs_buffer, *tab2 = ufs_buffer + sizeof(ufs_buffer) / 2;
-	uint8_t ba, bb;
-
-	if (!ab_find(&g, ab_primary)) {
-		print("ab: no unit with boot_a and boot_b in a sound GPT: switch with `fastboot --set-active` instead\n");
-		return 0;
-	}
-	ba = tab[g.a * g.esize + 54]; bb = tab[g.b * g.esize + 54];
-	print("ab: boot_a A/B byte %x, boot_b %x\n", (uint64_t)ba, (uint64_t)bb);
-	if (((ba & AB_ACTIVE) != 0) == ((bb & AB_ACTIVE) != 0)) {
-		print("ab: not exactly one slot is active: nothing written\n");
-		return 0;
-	}
-	/*
-	 * Only the slot that holds HackiOS's image is given away. Started any other way -- `fastboot boot` of the
-	 * same image, with Android's slot the active one -- exchanging the bytes would make the wrong slot active;
-	 * then Android's slot already is, and a reset is all it takes.
-	 */
-	{
-		int ours_a = ab_is_ours(&g, tab, g.a), ours_b = ab_is_ours(&g, tab, g.b);
-		int ours_active = (ours_a && (ba & AB_ACTIVE)) || (ours_b && (bb & AB_ACTIVE));
-
-		if (ours_a == ours_b) {
-			print("ab: %s HackiOS's image: nothing written (`fastboot --set-active` instead)\n",
-			    ours_a ? "both boot partitions hold" : "neither boot partition holds");
-			return 0;
-		}
-		if (!ours_active) {
-			print("ab: Android's slot is the active one already (HackiOS was not started from its own slot): "
-			    "nothing written, a reset starts Android\n");
-			return 1;
-		}
-	}
-	memcpy(tab2, tab, g.read);                       /* the primary table, kept while the backup is read */
-	gb = g;
-	if (!ab_read_gpt(&gb, g.alt_lba, ab_backup) || gb.bytes != g.bytes || memcmp(ufs_buffer, tab2, g.bytes) != 0) {
-		print("ab: the backup GPT is missing or differs from the primary one: nothing written\n");
-		return 0;
-	}
-	/* the new table: the two bytes exchanged, nothing else */
-	tab2[g.a * g.esize + 54] = bb; tab2[g.b * g.esize + 54] = ba;
-	uint32_t crc = ufs_crc32(tab2, g.bytes);
-	for (int pass = 0; pass < 2; pass++) {               /* 0: backup, 1: primary */
-		uint8_t *h = pass ? ab_primary : ab_backup;
-		uint64_t hlba = pass ? 1 : g.alt_lba, elba = *(uint64_t *)(h + 72);
-		uint32_t hsize = *(uint32_t *)(h + 12);
-		*(uint32_t *)(h + 88) = crc;
-		*(uint32_t *)(h + 16) = 0;
-		*(uint32_t *)(h + 16) = ufs_crc32(h, hsize);
-		memset(ufs_buffer, 0, g.bs);
-		memcpy(ufs_buffer, h, 512);
-		if (EFI_ERROR(g.bio->write_blocks(g.bio, g.bio->media->media_id, elba, g.read, tab2)) ||
-		    EFI_ERROR(g.bio->write_blocks(g.bio, g.bio->media->media_id, hlba, g.bs, ufs_buffer))) {
-			print("ab: write of the %s GPT failed\n", pass ? "primary" : "backup");
-			return 0;
-		}
-	}
-	if (g.bio->flush_blocks) {
-		g.bio->flush_blocks(g.bio);
-	}
-	/* read both back: sound, and the bytes where they should be */
-	struct ab_gpt chk = g;
-	uint8_t hb[512];
-	if (!ab_read_gpt(&chk, 1, hb) || ufs_buffer[g.a * g.esize + 54] != bb || ufs_buffer[g.b * g.esize + 54] != ba ||
-	    !ab_read_gpt(&chk, g.alt_lba, hb) || ufs_buffer[g.a * g.esize + 54] != bb || ufs_buffer[g.b * g.esize + 54] != ba) {
-		print("ab: read back does not match: the phone may need `fastboot --set-active=b`\n");
-		return 0;
-	}
-	print("ab: slots exchanged: boot_a %x, boot_b %x\n", (uint64_t)bb, (uint64_t)ba);
-	return 1;
+	print("ab: no slot switch from the loader (2026-12-02: a flags-only switch bricked the boot); start Android with "
+	    "power + volume down, then `fastboot reboot`\n");
+	return 0;
 }
 
 /* is there an A/B pair to go back to (without writing anything) */
