@@ -999,6 +999,40 @@ orientation_blocking(__unused id self, __unused SEL selector)
 	return object == nil ? nil : ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName("autorelease"));
 }
 
+/*
+ * (2026-12-06, work/notes/wake-sources-1206.md section 6) Boot-arg sensor_dark=1: while SpringBoard has blanked the
+ * screen (its notify state com.apple.springboard.hasBlankedScreen), the orientation and the light are looked at once a
+ * second instead of every 100 / 250 ms -- nothing turns or dims a screen that is off; back to the usual pace within a
+ * second of the screen coming on. 0 / absent: as before.
+ */
+static int sensor_dark = -1;
+
+static bool
+sensors_resting(void)
+{
+	static int token = -1;
+	uint64_t state = 0;
+
+	if (sensor_dark < 0) {
+		char arguments[1024] = "";
+		size_t size = sizeof(arguments) - 1;
+
+		sensor_dark = sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 &&
+		    (strncmp(arguments, "sensor_dark=1", 13) == 0 || strstr(arguments, " sensor_dark=1") != NULL);
+		if (sensor_dark) {
+			say("hakios: sensor_dark=1: orientation and light looked at once a second while the screen is blanked\n");
+		}
+	}
+	if (!sensor_dark) {
+		return false;
+	}
+	if (token < 0 && notify_register_check("com.apple.springboard.hasBlankedScreen", &token) != NOTIFY_STATUS_OK) {
+		token = -1;
+		return false;
+	}
+	return notify_get_state(token, &state) == NOTIFY_STATUS_OK && state != 0;
+}
+
 static void *
 orientation_thread(__unused void *arg)
 {
@@ -1021,7 +1055,7 @@ orientation_thread(__unused void *arg)
 				say("hakios: orientation: %d (UIDeviceOrientation)\n", value);
 			}
 		}
-		usleep(100000);
+		usleep(sensors_resting() ? 1000000 : 100000);      /* (sensor_dark=1: once a second while blanked) */
 	}
 }
 
@@ -2270,7 +2304,7 @@ light_thread(void *arg)
 			events = count;
 			quiet = 0;
 		}
-		usleep(250000);
+		usleep(sensors_resting() ? 1000000 : 250000);      /* (sensor_dark=1: once a second while blanked) */
 	}
 }
 
