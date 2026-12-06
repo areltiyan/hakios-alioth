@@ -726,6 +726,48 @@ refresh_arm(void)
  * common setting), the refresh rate's switch set again, display on. Only with boot-arg panel_sleep=1 until it is
  * known on the phone that the panel comes back (2026-10-31); a DCS that fails leaves it as it was.
  */
+/*
+ * (2026-12-06, PLAN W7/C6 step S1; work/notes/display-off-power-1206.md) Boot-arg disp_off_ar=1: once the panel sleeps,
+ * INTF_1's auto-refresh is switched off (TEAR_AUTOREFRESH_CONFIG bit 31 -- the same register refresh_idle already writes
+ * live), so the engine starts no frame for a sleeping panel even if the tear check's counter runs past its 0xffff height
+ * without a TE (disp_census=1 shows whether it did). On the way back -- a wake, and so the way back to the loader, which
+ * wakes the panel too -- it is put back after TE on and the rate set, one frame (8.3 ms) before display on. No clock or
+ * power is touched. 0 / absent: as before.
+ */
+static int ar_off = -1;                 /* (-1: the boot-arg not looked at yet) */
+static bool ar_switched_off;
+static uint32_t ar_saved;
+
+static void
+ar_sleep(void)                          /* (panel_mtx held: the panel just went to sleep) */
+{
+	if (ar_off < 0) {
+		uint32_t on = 0;
+
+		ar_off = PE_parse_boot_argn("disp_off_ar", &on, sizeof(on)) && on == 1;
+	}
+	if (!ar_off || ar_switched_off) {
+		return;
+	}
+	ar_saved = intf_rd(TEAR_AUTOREFRESH_CONFIG);
+	if (ar_saved & (1u << 31)) {
+		intf_wr(TEAR_AUTOREFRESH_CONFIG, ar_saved & ~(1u << 31));
+		ar_switched_off = true;
+		printf("alioth panel: disp_off_ar: the auto-refresh off while the panel sleeps (%#x -> %#x)\n", ar_saved,
+		    intf_rd(TEAR_AUTOREFRESH_CONFIG));
+	}
+}
+
+static void
+ar_wake(void)                           /* (before display on) */
+{
+	if (ar_switched_off) {
+		intf_wr(TEAR_AUTOREFRESH_CONFIG, ar_saved);
+		ar_switched_off = false;
+		delay_for_interval(9, NSEC_PER_MSEC);   /* (one frame at 120 Hz before display on) */
+	}
+}
+
 static int
 panel_wake_steps(void)                  /* (panel_mtx held, or alone: the kernel's start, the way back to the loader) */
 {
@@ -741,6 +783,7 @@ panel_wake_steps(void)                  /* (panel_mtx held, or alone: the kernel
 			rc = send_switch(&k11a_timings[i]);
 		}
 	}
+	ar_wake();                              /* (disp_off_ar=1: the auto-refresh back, whatever went before) */
 	if (rc == 0) {
 		rc = alioth_dsi_dcs_write(display_on, 2, true, 0x05);
 	}
@@ -839,6 +882,7 @@ alioth_panel_power(bool on)
 		panel_asleep = rc == 0;
 		printf("alioth panel: asleep with the display off%s (%d)\n", rc == 0 ? "" : ": NOT ALL OF IT", rc);
 		if (panel_asleep) {
+			ar_sleep();             /* (disp_off_ar=1; before the census, which then shows its effect) */
 			census_arm();
 		}
 		lck_mtx_unlock(panel_mtx);
