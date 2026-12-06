@@ -206,7 +206,7 @@ Each item has been checked on the phone.
 | Graphics | The compositor and applications on the Adreno 650 through Mesa (freedreno): OpenGL ES 1, 2 and 3, GLKit, SceneKit, SpriteKit, Core Image; PVRTC textures decoded on the CPU; a GPU address space per process; a hung GPU is reset after about 2 s |
 | Metal | Installed apps get a Metal device (this port's own driver, on the Adreno 650): Map draws with Metal at about 60 fps; SceneKit, SpriteKit, Core Image and Flutter run on it; System Check passes 95 of its 98 Metal tests (the one failure: no Metal plug-in published on the accelerator service, by design) |
 | Modem and GPS | The external Snapdragon X55 modem is booted by the kernel over PCIe (MHI, Sahara, QRTR, QMI). GPS, BeiDou, GLONASS, Galileo and QZSS fixes go into iOS's location services, for every app; with assistance (network time, XTRA orbits, a Wi-Fi position) the first fix comes in 41–63 s. About shows the IMEI; Settings has its Cellular row. The cellular code (a community port, above) is merged, off by default; no SIM in our phone |
-| Input | Touch screen with multitouch, power and volume buttons, vibration; Tap to Wake as on an iPhone (off by default here) |
+| Input | Touch screen with multitouch, power and volume buttons, vibration; Tap to Wake as on an iPhone (off by default here). Replacement (non-original) screens are best effort: one with a FocalTech touch part works with [`touch_crc0=1`](docs/alioth/boot-args.md) |
 | Sound | Speakers (CS35L41), microphone (Voice Memos records) |
 | Wi-Fi | Joins the network configured at build time, 5 GHz preferred; networks can also be chosen and switched in Settings > Wi-Fi (scan, password, switch: SunStarJ's work), and a package can be built with no network in it (`wifi_file=0`) |
 | Bluetooth | Discoverable, scan, pairing, Bluetooth audio to speakers and headphones; Bluetooth LE keyboards and mice (pairing, typing, the pointer, their battery level) |
@@ -334,3 +334,6 @@ and [Mesa](https://mesa3d.org/) (freedreno).
 
 Cellular on this phone: `Otávio Henrique` (@otaviomoraiis on Telegram), whose SDX55 port (on kit-v1.7.2, from the
 Mi 10 / Mi 10S cellular bridge) is being merged here, the screenshots above included.
+
+Touch on a replacement screen with a FocalTech part: @areltiyan, who found that its reports carry 00 00 where the
+CRC belongs and wrote the fix (`touch_crc0`, issue #4).

@@ -193,7 +193,7 @@ GLONASS、Galileo、QZSS）和各自的信号强度、它的定位结果，以�
 | 图形 | 系统合成和 App 都通过 Mesa（freedreno）在 Adreno 650 上渲染：OpenGL ES 1、2、3，GLKit、SceneKit、SpriteKit、Core Image；PVRTC 纹理由处理器解码；每个进程独立的 GPU 地址空间；GPU 卡死约 2 秒后自动复位 |
 | Metal | 自己装的 App 可以用 Metal（这个移植自己的驱动，跑在 Adreno 650 上）：Map 用 Metal 约 60 帧，SceneKit、SpriteKit、Core Image、Flutter 都能走 Metal；System Check 的 98 项 Metal 测试通过 95 项（唯一失败的那项是系统里没有登记 Metal 驱动插件，这里有意这样做） |
 | 基带和 GPS | 外置的骁龙 X55 基带开机由内核通过 PCIe 启动（MHI、Sahara、QRTR、QMI）。GPS、北斗、GLONASS、Galileo、QZSS 定位交给 iOS 的定位服务，所有 App 都能用；辅助定位（网络时间、XTRA 星历、Wi-Fi 粗定位）下第一次定位 41–63 秒。「关于本机」显示 IMEI，设置里有「蜂窝网络」。蜂窝网络的代码（社区移植，见上）已合并，默认关闭；我们的手机没有 SIM 卡 |
-| 输入 | 多点触摸、电源键和音量键、振动；和 iPhone 一样的「轻点唤醒」（这里默认关闭） |
+| 输入 | 多点触摸、电源键和音量键、振动；和 iPhone 一样的「轻点唤醒」（这里默认关闭）。换过的（非原装）屏幕只能尽力支持：带 FocalTech 触摸芯片的一种加 [`touch_crc0=1`](docs/alioth/boot-args.zh.md) 能用 |
 | 声音 | 扬声器（CS35L41）、麦克风（语音备忘录能录音） |
 | Wi-Fi | 自动连接构建时写入的网络，优先 5 GHz；也可以在「设置 → Wi-Fi」里选网络、输入密码、切换（SunStarJ 做的），打包时也可以不写入任何网络（`wifi_file=0`） |
 | 蓝牙 | 可被发现、搜索、配对，蓝牙音频可输出到音箱和耳机；蓝牙 LE 键盘和鼠标（配对、打字、指针、电量） |
@@ -305,3 +305,6 @@ FFT-infra 的 QcomXnuUsbDebug（USB 设备驱动）和 [Mesa](https://mesa3d.org
 
 这台手机上的蜂窝网络：`Otávio Henrique` (@otaviomoraiis on Telegram)。他基于 kit-v1.7.2 做的 SDX55 移植（源自小米 10 /
 小米 10S 的蜂窝桥接）正在合并进本仓库，上面的截图也来自他。
+
+换过屏、带 FocalTech 触摸芯片的手机上的触摸：@areltiyan。他发现这块芯片的报告在 CRC 的位置是 00 00，并写了修复
+（`touch_crc0`，issue #4）。
