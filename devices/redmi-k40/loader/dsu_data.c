@@ -156,6 +156,16 @@ dd_marker_is_ours(const uint8_t *b)
  * darwin's block device on userdata_gsi, or NULL. `may_claim`: ufs_write=1 this run -- a new area (block 0 zero) is
  * claimed by writing the marker. Said on the screen and in the log either way.
  */
+/*
+ * (2026-12-06, work/notes/kit-hfs-1206.md 4.2 / 4.3) dd_claimed_now: this run claimed a new, zeroed area (the marker just
+ * written) -- with the loader key dsu_newfs=1 the kernel's line then gets var_hfs_new=2 (run_kernel), and init makes the
+ * HFS+ volume there whatever block 1024 holds; a kept area (its marker there) never gets it. And before the data area is
+ * used at all: system_gsi's first block must be an APFS container -- a map left from before a data wipe (lp_metadata on
+ * /metadata outliving /data) points at blocks Android may own now, and this is the cheapest sign of that.
+ */
+static int dd_claimed_now;
+static int dsu_newfs;                   /* "dsu_newfs=1" on the line (parsed with the other keys, run_kernel) */
+
 static efi_block_io *
 dsu_data_bio(int may_claim)
 {
@@ -170,6 +180,13 @@ dsu_data_bio(int may_claim)
 	dd_state = -1;
 	if (!dsu_find(&host) || dsu_data_extents == 0) {
 		print("darwin: no DSU with a userdata_gsi: no data partition\n");
+		return NULL;
+	}
+	/* (12-06, 4.2) the system image first: an APFS container ("NXSB" at 32 of its first block), or the map is stale */
+	if (dsu_extents == 0 || host->media->block_size < 512 || host->media->block_size > DD_BLOCK ||
+	    dsu_read(host, 0, DD_BLOCK, b0) != 0 || memcmp(b0 + 32, "NXSB", 4) != 0) {
+		print("darwin: system_gsi's first block is not an APFS container: the DSU map may be stale (a data wipe?): the "
+		    "data area is not used\n");
 		return NULL;
 	}
 	hbs = host->media->block_size;
@@ -230,7 +247,9 @@ dsu_data_bio(int may_claim)
 			print("darwin: the marker could not be written and read back: not used\n");
 			return NULL;
 		}
-		SAY("darwin: userdata_gsi claimed as the data partition (its marker written)\n");
+		SAY("darwin: userdata_gsi claimed as the data partition (its marker written)%s\n",
+		    dsu_newfs ? ": the kernel is told it is new (var_hfs_new=2)" : "");
+		dd_claimed_now = 1;
 	}
 	dd_state = 1;
 	SAY("darwin: on the DSU's userdata_gsi, %d MB in %d extent(s)%s\n", dd_blocks * DD_BLOCK >> 20,

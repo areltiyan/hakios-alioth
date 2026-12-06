@@ -111,6 +111,10 @@ dsu_load(efi_block_io *data, uint64_t want)
 	}
 	clean_dcache((uint64_t)(uintptr_t)dest, (uint64_t)(uintptr_t)dest + want);
 	resident_rd_size = want;
+	/* (12-06, work/notes/kit-hfs-1206.md 4.1) "oem verify" CRCs this as it does a download's: the kit compares it with
+	   its own system.apfs before it trusts the DSU image */
+	last_download_at = (uint64_t)(uintptr_t)dest;
+	last_download_len = want;
 	SAY("dsu: %d bytes of system_gsi read into the resident area (%x) in %d ms\n", want, win_base + RESIDENT_RD_OFFSET,
 	    (READ_SYSREG(CNTVCT_EL0) - t0) / (READ_SYSREG(CNTFRQ_EL0) / 1000));
 	return NULL;

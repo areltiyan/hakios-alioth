@@ -920,8 +920,19 @@ mount_data_volume(void)
 		}
 		return 0;
 	}
+	/*
+	 * (2026-12-06, work/notes/kit-hfs-1206.md 4.3) var_hfs_new=2 -- put on the line by the loader itself (dsu_newfs=1)
+	 * only in the run that claimed a new, zeroed data area: the volume is made whatever block 1024 holds (an old
+	 * volume's header after gsi_tool wipe-data zeroed only the marker is not to be taken for today's data). Never on a
+	 * kept area: the loader does not say it then. var_hfs_new=1 as before: only where no volume is.
+	 */
+	if (there && fresh != NULL && strcmp(fresh, "2") == 0) {
+		printf("  %s: the loader claimed this area as new this boot (var_hfs_new=2): a new volume over the old header\n",
+		    raw);
+		there = 0;
+	}
 	if (!there) {
-		if (fresh == NULL || strcmp(fresh, "1") != 0) {
+		if (fresh == NULL || (strcmp(fresh, "1") != 0 && strcmp(fresh, "2") != 0)) {
 			printf("  %s has no HFS Plus volume (var_hfs_new=1 makes one); a memory filesystem instead\n", raw);
 			return 0;
 		}

@@ -3776,8 +3776,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	block_write_part = -1;
 	block_write_first = BLOCK_WRITE_FIRST;
 	blk_wfe = 0;
+	dsu_newfs = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
 		blk_wfe |= starts_with(c, "blk_wfe=1") && (c == pi.cmdline || c[-1] == ' ') && (c[9] == 0 || c[9] == ' ');
+		/* (12-06, dsu_data.c) "dsu_newfs=1": a data area claimed this run is announced to the kernel (var_hfs_new=2) */
+		dsu_newfs |= starts_with(c, "dsu_newfs=1") && (c == pi.cmdline || c[-1] == ' ') && (c[11] == 0 || c[11] == ' ');
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
 			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
 		}
@@ -4043,6 +4046,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			kernel_line[n++] = hex[(address >> shift) & 0xf];
 		}
 		if (n < KERNEL_LINE_LENGTH - 1) kernel_line[n++] = ' ';
+	}
+	/* (12-06, dsu_data.c; dsu_newfs=1) the data area was new and claimed this run: init makes its HFS+ volume (once) */
+	if (dd_claimed_now && dsu_newfs) {
+		for (const char *c = "var_hfs_new=2 "; *c && n < KERNEL_LINE_LENGTH - 1; c++) {
+			kernel_line[n++] = *c;
+		}
+		dd_claimed_now = 0;
 	}
 	const char *cut = pi.cmdline;
 	for (; *cut && n < KERNEL_LINE_LENGTH - 1; cut++) {
