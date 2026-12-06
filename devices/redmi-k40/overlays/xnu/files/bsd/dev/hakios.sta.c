@@ -202,8 +202,44 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			}
 			lck_mtx_unlock(&sta_lock);
 		} else if (leave) {
+			/*
+			 * (2026-12-06, the school run 144841) A leave with no network joined told wifid "link down" all the same,
+			 * and wifid sends one or two leaves before EVERY join (Apple80211DisassociateExt, reason 8). After "Forget
+			 * This Network" nothing is joined: the two link-downs reached wifid 10 ms into the next join of the
+			 * 802.1X network, which took them for that join's link lost and gave up (-3905) before the join ever
+			 * reached us -- the re-join failing within ~40 ms of 11-20 and 12-06. A first join after another network
+			 * worked because there the link-down was true and came before the join. wifi_leave_quiet=1: the link-down
+			 * only when there was a link (joined, or an 802.1X join associated); wifi_leave_quiet=0: as before.
+			 */
+			static int quiet = -1;
+			bool had_link = true;
+
+			if (quiet < 0) {
+				uint32_t on = 0;
+
+				PE_parse_boot_argn("wifi_leave_quiet", &on, sizeof(on));
+				quiet = on != 0;
+			}
+			if (quiet) {
+				struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
+
+				if (state != NULL) {
+					ops->state(state);
+					had_link = state->phase == HAKIOS_STA_JOINED ||
+					    (state->phase == HAKIOS_STA_JOINING && state->authenticating);
+					kfree_data(state, sizeof(*state));
+				}
+			}
 			ops->leave();
-			hakios_apple80211_event(HAKIOS_STA_LINK, 0);
+			if (had_link) {
+				hakios_apple80211_event(HAKIOS_STA_LINK, 0);
+			} else {
+				static unsigned said;
+
+				if (said++ < 20) {
+					hakios_wifi_tell("wifi: a leave with no network joined: no link-down told to wifid (wifi_leave_quiet=1)\n");
+				}
+			}
 		} else if (do_join) {
 			bool was_standing, test_fail = false;
 			uint32_t test_left = 0;
