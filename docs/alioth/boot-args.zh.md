@@ -55,6 +55,11 @@ umi_bt=1 cam=5 torch=3 usb=3`；日常行里其余的都成了代码自己的默
 | `torch_idle=N` | 毫秒，1–1000 | 手电筒灭着时，它的服务等 iOS 来叫 | 48 → 10 次/秒。还没试过打开 |
 | `gov_idle=N` | 毫秒，40–1000 | CPU 调速（`cpugov`）每 20 毫秒看一次各核的负载；每一组核都在最低频率、几乎没事做（最忙的核不到 30%）、最近 500 毫秒没有触摸时，改成 N 毫秒后再看。手指一按下就马上叫醒它，所以触摸时的升频不会比以前晚；没有触摸而负载变大，要到这次小睡结束才看到 | N=100：静止时 `cpufreq:gov_thread` 每秒唤醒 47.8 → 11.1 次；静止时的频率和以前一样（大核平均 722–762 MHz，97–99% 的时间在最低档）；主屏幕上每 5 秒滑一次、共 12 次（run 154925）：13 次触摸照样都算到了，其中 12 次碰上调速在小睡，手指按下后 24–28 微秒就把它叫醒（以前要等到下一次看，最多 20 毫秒） |
 | `gov_why=0` | 0（默认：有 `gov_idle` 时开） | 诊断用：每分钟在 `gov_idle` 那行旁边多打两行，说明调速为什么没小睡——每组核因为档位不在最低、正等着降档、最忙的核到了 30% 以上各拒绝了多少次，最忙那个核负载的分布，以及每个核这一分钟的忙碌比例。`gov_why=0` 关掉 | 2026-12-06 写好（12-05 的功耗测试：每分钟约 2900 次查看一次也没小睡），还没在手机上跑过 |
+| `gov_idle_pct=N` | %，10–90（30） | gov_idle 的门槛：每组核最忙的那个都低于 N% 时调速才小睡（和以前一样是 30）。80 = 只要没有哪组要升档就小睡（1.25 倍还低于最低档）；负载变大要到小睡结束才看到，手指一按马上叫醒 | 2026-12-06 写好，还没在手机上跑过（12-05 的功耗测试一次也没小睡；12-04 以前 66–85% 的查看都在小睡后） |
+| `usb_idle_ms=N` | 毫秒，5–200（关） | 设备模式的 USB 线程不管插没插线都每 1 毫秒看一次控制器（每秒约 1000 次唤醒，静止时内核里最多的）；PMIC 看到外面没有 VBUS（没插电脑的线，每 250 毫秒看一次）时改成每 N 毫秒；VBUS 回来又是每 1 毫秒 | 2026-12-06 写好，还没在手机上跑过 |
+| `keys_dark_ms=N` | 毫秒，20–100（关） | 侧边键和音量键每 20 毫秒读一次（每次两次 PMIC 读）；面板睡眠时改成每 N 毫秒——按一下比这长，唤醒最多晚 N 毫秒 | 2026-12-06 写好，还没在手机上跑过 |
+| `logsave_dark_ms=N` | 毫秒，200–2000（关） | logsave 每 100 毫秒看一次控制台；SpringBoard 熄屏后改成每 N 毫秒（超过内核能留的一阵日志照常记为丢失）。另外 2026-12-06 起总是这样：没有新内容就不 fsync | 2026-12-06 写好，还没在手机上跑过 |
+| `blk_wfe=1` | 1（关；引导程序那一行的参数） | 有 `ufs=2` 时引导程序的核每轮看 64 次内核的块设备信箱、中间空转，整轮运行都不空闲；加上它就看一次然后 WFE 等事件流的下一拍（约 53 微秒）——一个请求最多多等一拍。需要带它编译的引导程序镜像（开发目录的 work/out/alioth-xnu-wfe.img） | 2026-12-06 写好，还没在手机上跑过 |
 | `gpugov_idle=1` | 1 | GPU 调速（`gpugov`）每 50 毫秒看一次 GPU 的负载；GPU 已经在最低频率、100 毫秒没有新的提交、最近 500 毫秒没有触摸时，改成等下一次提交或手指按下（最多等 1 秒）；每次看做的事不变 | 静止时（run 171404，晚一些的普查）：`adreno:gpu_gov_thread` 每秒唤醒 19.6 → 1.2 次（大约一秒看一次，每分钟 1–2 次提交把小睡提前结束）；在主屏幕上滑 12 次：GPU 的频率和投票都和不开时一样（那几分钟 670 MHz 占 9–11%），7 次小睡被触摸叫醒，7 次被提交叫醒（run 163326） |
 
 ## Wi-Fi
@@ -75,6 +80,7 @@ umi_bt=1 cam=5 torch=3 usb=3`；日常行里其余的都成了代码自己的默
 |---|---|---|---|
 | `touch_report_len=N` | 字节数，8–63（默认 62；每次读都失败时自己试别的长度） | 从一开始就按 N 字节读 FocalTech 的报点。不加这个参数时：开机后头 16 次读全部失败，内核先记下固件版本和厂商 ID，再试 63 字节（10 个触点后面多一个字节，CRC 也盖住它：issue #3 那块换过的屏，jiesenx 查出来的），然后试 32、26、20、14、8（触点更少），哪个能读就一直用哪个；一轮都不行，只要还没读到过报点，就每 500 毫秒再试一轮（issue #3 那颗芯片开机后约 49 秒内只回全 0 的帧）。内核日志里 `focaltech:` 开头的行会写明 | 本机的芯片：62 字节，不会走到回退。issue #3 的芯片：63 字节，触摸正常（jiesenx 用自己按 63 读的版本测的） |
 | `touch_wake=N` | 0–3（3，2026-12-05 起） | 熄屏时触摸怎么处理。3：和 iPhone 一样由 iOS 决定，看设置 › 辅助功能 › 触控 › "轻点唤醒"，这里默认关闭（`tap_to_wake=1`：用 iOS 自己的默认值，开）：关着什么都不做，开着轻点一下就唤醒（还没有距离传感器，放在口袋里也一样）。0：不管设置，什么都不做；1：所有触摸都交给 iOS 并点亮屏幕（以前的行为）；2：双击唤醒，其他触摸都不交给 iOS。熄屏前已经按着的手指照常 | 12-05 的续航测试：用 1 时，大多数熄屏后约 4 秒屏幕又亮了 |
+| `touch_crc0=N` | 1–2（关） | 带 FocalTech 触摸芯片的换屏（runtime ID 0x5652，issue #4）发出的真实触摸报告在 CRC 的位置是 00 00：1 在报告本身完整时（没有手势、数量合理、每个触点都在屏内、最后一个触点后都是 0xff）接受它——报告人的补丁；2 另外接受晚一个字节的报告和尾部变成 01 的报告。原装芯片总是发 CRC | issue #4 的报告人（1）：之前 7068 次读 0 次有效，之后 3816 次读 2599 次；2：用他的帧在电脑上测过 |
 
 ## 声音
 
@@ -170,6 +176,9 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 | `otg_pool_pa=PA` | 加载器给的（有 `otg=3` 及以上，或者 `usb=2` / `usb=3` 时） | 加载器在 3 GB 以下拿着的 2 MB，给控制器读写的东西用（libpayload 的环里只放 32 位地址；内核的内存从 3 GB 开始，3.125 GB 以上又被系统镜像占满）。加载器像拿显示屏的扫描槽那样，从固件的内存里拿，一个会话只拿一次，而且拿完还得剩 48 MB 才拿。没有这个参数时，内核自己去找 | 12-01（220510 轮）：拿到 0x93fd0000 起的 2 MB，显示屏的两个额外扫描槽照旧；Hub 上的键盘、鼠标都正常 |
 | `otg_step_ms=N` | 配 `otg=3`，最多 5000 | 切换到主机模式、初始化 xHCI 的时候，每打一行日志就停 N ms，让 Wi-Fi 那边先拿到这一行，再走下一步（给可能以重启收场的那种测试用） | |
 | `otg_debug=1`、`otg_poll_us=N` | 配 `otg=3` | libpayload 说出它在做什么；轮询间隔（500–20000 µs，默认 2000） | |
+| `otg_fast_ms=N` | 毫秒，2–100（关） | 测 USB 硬盘掉线：主机模式下每 N 毫秒（而不是 250）看一次 PMIC，还读升压和 USB 输入的锁存中断状态（只读），即使端口的变化只计数也把它们的变化打出来——短暂的 VBUS 下跌会出现在掉线之前 | 2026-12-06 写好，还没在手机上跑过 |
+| `usb_hsphy=N` | 1–2（关） | 手机的高速 USB PHY：1 在主机模式开始时打出它的调校寄存器（只读；我们的代码不写它们，手机的设备树会覆盖）；2 另外把它的 3.3 V 供电（PM8150 L2）投票打开，和 `usb_pd=1` 一样 | 2026-12-06 写好，还没在手机上跑过 |
+| `usbmsc_quiet=1` | 1（关） | 测 USB 硬盘掉线：盘枚举后 2 秒内不发命令，不发 START STOP UNIT，已挂上的盘每 10 秒（而不是每秒）检查一次，GPT 的分区项一次读完（挂载时约 7 次读而不是 134 次）；还没变成盘就掉了的设备会打出来 | 2026-12-06 写好，还没在手机上跑过 |
 | `otg=2` | 2（默认关） | 在 otg=1 的基础上，口子可以对外供电。口子空出来以后（detached，也没有外来的 VBUS），先把升压限流降到 1000 mA，再把 Type-C 改成双角色、优先当受电方（MODE_CFG 0x1544 的 4:0 位 = 0x10）。之后由 PMIC 自己判断：只有我们是 source、而且看到对面是设备的 Rd 时才给 5 V，设备拔掉就断电。绝不写的：只当供电方的模式、用软件开升压（CMD_OTG）。出现 OTG 故障或 VBUS 错误就改回只受电。这一轮结束时两个寄存器都按原样恢复 | 12-01（202539 轮）：转接器（Rd）和 Hub（Rd + Ra）都拿到了 5 V，每次拔掉 250 ms 内就断电；插回电脑线时手机是受电方，升压一直关着。接在转接器上的鼠标不亮：没有主机和它打交道，USB 设备会挂起（otg=3 下就亮了）。结束时照原样恢复（0x02、0x03） |
 | `otg=1` | 1（默认关） | 只读地看主机模式要用到的东西：PMIC 的 DCDC（OTG 升压）、USB 输入、Type-C、PD PHY 这几个通道归哪个系统写；控制器的 xHCI 能力寄存器；之后 Type-C 口、升压、USB 输入和控制器一有变化就记一行（每 250 ms 看一次），这一轮结束时再说一遍 | 12-01（114714 轮）：四个通道都归我们（系统 0）。口子被设成只能受电（Type-C 模式 0x02），所以插上转接器、键盘、鼠标或 Hub 都完全看不到（CC 断开，VBUS 0 V）。升压关着，限流 2000 mA，由 Type-C 硬件控制开关（OTG_CFG 0x22）。xHCI 1.10：64 个槽、3 个中断器，1 号口 USB 2.0、2 号口 USB 3.1，2 个 scratchpad，64 字节上下文。之后 Android 照常充电 |
 | `otg_xhci=0` | 0（默认读） | 配 `otg=1`：不读 xHCI 寄存器 | |
@@ -212,6 +221,7 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 | `nfc=N` | 0–2（2） | 0：驱动什么都不做（芯片保持 bootloader 留下的样子：通电、空闲、不开射频）。1：只做握手：VEN 先拉低再拉高，FIRM 保持低电平（从不进固件下载模式），CORE_RESET（保留配置）、CORE_INIT，每个包都记日志，然后关掉芯片。2：握手之后开读卡器：ISO-DEP 映射到 ISO-DEP 接口（只做读卡端，不模拟卡），以及 `/dev/hakios-nfc`（等卡、一次收发、放开、芯片信息：`bsd/sys/hakios.nfc.h`）；只在程序轮询时开射频；运行结束时关掉芯片 | run 005753（`nfc=1`）：NCI 2.0、NXP、SN100 B、固件 10.36，RF 接口有 Frame、ISO-DEP、NFC-DEP 和 NXP 自己的。run 022248（`nfc=2`）：开始轮询 24 ms 后激活一张银行卡，15 次收发约 0.36 秒。12-05：用 NFC Reader 读了银行卡（EMV）、ICOCA（FeliCa）、Opal 和 Myki（DESFire）、交通联合卡，不加任何 boot-arg（默认值） |
 | `corenfc=0` | 0–1（1） | 给所有 App 用的 Core NFC：iOS nfcd 的替身（`corenfc_server`，任务 `com.hakios.corenfc`，用原来的 Mach 服务名按需启动）通过 `/dev/hakios-nfc` 应答 `NFCTagReaderSession`：ISO 7816 卡（选中 App 的 Info.plist 里卡片接受的第一个标识）和 FeliCa 卡，连接、发命令、结束。还没有：NDEF 会话、ISO 15693、读卡弹窗。`corenfc=0`：它直接退出，Core NFC 报告不能读卡 | 12-05：用 Core NFC 公开 API （`corenfc_probe`）读银行卡：拿到卡、SELECT PPSE（SW 9000），然后像 iPhone 上一样收到"Session invalidated by user"；FeliCa 卡：Read Without Encryption 读到 1 块。从此默认开启 |
 | `nfc_poll_v=1` | 0–1（0） | 诊断用：也轮询 NFC-V（ISO 15693），只为在内核日志里看到这种卡，不读它 | 12-05：芯片接受四种技术的轮询 |
+| `corenfc_ndef=1` | 1（关） | Core NFC 的 NDEF 读取会话（`NFCNDEFReaderSession`）：轮询 ISO-DEP A/B、FeliCa 和第 2 类标签（NTAG、MIFARE Ultralight），读出标签里的 NDEF 消息（第 2 类：CC 和 TLV；第 4 类：NDEF 应用；第 3 类：卡的第一个系统是 12FC 时）并像 nfcd 一样交给 App；回答 `readNDEF` / `queryNDEFStatus`（只读：状态为只读）；标签会话里第 2 类标签作为 `NFCMiFareTag`。不加时 NDEF 会话照旧被拒绝 | 2026-12-06 写好，还没在手机上跑过（标签格式在电脑上测过） |
 
 ## 系统
 
@@ -219,6 +229,8 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 |---|---|---|---|
 | `at_home=1` | 1（2026-11-26 起默认 1；0：和以前一样） | 辅助触控的「主屏幕」当主屏幕键用：assistivetouchd 里的 `libhakios.at.dylib` 通过 `/dev/hakios-touch` 发按键。iOS 自己用的虚拟 HID 设备这个内核做不出来 | 设置 → 辅助触控 → 主屏幕能回到主屏幕了（以前没反应） |
 | `dt_buttons=0` | 0–1（1，2026-12-05 起；引导程序那一行的参数） | 引导程序的设备树里加上和 iPhone X 一样的 `/buttons`（home-button-type 2）和带 `ttw-supported` 的 `multi-touch` 节点：MobileGestalt 的 HomeButtonType 为 2（侧边按钮，辅助功能里是「侧边按钮」页），DeviceSupportsTapToWake 为是（设置里的「轻点唤醒」）。`dt_buttons=0`：两个节点都不加，和以前一样 | 12-05（boot 234052）：MobileGestalt 的缓存重建后 HomeButtonType 2、DeviceSupportsTapToWake 1 |
+| `disp_census=1` | 1（关） | 只读：面板睡眠后 1 秒和 30 秒时，显示引擎从那以后给它送了多少帧（没有面板的 TE 时引擎可能还是大约每 218 毫秒发一帧）。"awake" 那行总会打出一次唤醒用了多久 | 2026-12-06 写好，还没在手机上跑过 |
+| `disp_off_ar=1` | 1（关） | 面板睡眠时关掉显示引擎的自动刷新（一个寄存器，`refresh_idle` 也写它），唤醒时在 display on 前一帧打开；引擎的其他部分都不关 | 2026-12-06 写好，还没在手机上跑过 |
 | `pb_store=1` | 1（2026-11-26 起默认 1；0：和以前一样） | 让 PosterBoard 的壁纸存储用自己的目录：内存启动时 PosterBoard 没有容器，它的存储位置是共享的 `Application Support`，重置存储时会把别的服务放在那里的东西一起删掉，其中就有 ScreenTimeAgent 用的远程管理数据库（PosterBoard 里的 `libhakios.pb.dylib`，来自上游的 `umi_posterboard.m`） | 同一个 root 上 ScreenTimeAgent 的 "Can't create coordinator" 从 14 次变成 0 次；它的数据库和 PosterBoard 自己的目录都还在；屏幕使用时间能打开；壁纸照旧 |
 | `lsd_hrn=0` | 0（12-03 起默认开，owner 定的） | 剪贴板和「供应商标识符」不再永远卡死。应用一拿到键盘就去问 pasted，pasted 向 lsd 要供应商标识符，lsd 先要向 MobileActivation 读激活记录（`+[LSHRNSupport deviceConfiguredForHRN]`）——而 mobileactivationd 在本移植上每十秒崩一次，从不回答，于是 lsd 发标识符的队列、pasted 和后面所有的应用都一直等下去（输入框里键盘打不了字、剪贴板坏掉、启动时读 `identifierForVendor` 的应用和游戏卡住）。lsd 里的 `libhakios.lsd.dylib` 像普通设备一样回答这个 HRN 检查（否），不去读激活记录；激活本身完全不碰 | 12-03（run 010908）：用调试器一路查到 IPA Installer -> pasted -> lsd -> mobileactivationd；加上之后（run 013512）网址输入框能打字，Terraria 能打开，剪贴板能粘贴 |
 | `mad_fast=0` | 0（12-03 起默认开，owner 定的） | apsd（推送服务）启动时不再永远等下去：它向 mobileactivationd 要 MobileActivation 的设备身份和激活记录，而 mobileactivationd 在本移植上从不回答，所有要和 apsd 说话的程序也跟着等——fileproviderd 的提供者（「我的 iPhone」）就在其中。apsd 里的 `libhakios.mad.dylib` 立刻回答两者都「没有」，就像一台没有它们的设备；激活本身完全不碰 | 12-03（run 033902）：用调试器查到 fileproviderd -> APSConnection -> apsd 主线程卡在 copyLegacyDeviceIdentity；加上之后（run 042629）apsd 能回答，fileproviderd 空闲 |
