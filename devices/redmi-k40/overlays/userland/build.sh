@@ -469,6 +469,11 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			llvm-nm -n --defined-only obj/libhakios.metal.dylib > obj/libhakios.metal.dylib.nm 2>/dev/null ||
 				rm -f obj/libhakios.metal.dylib.nm
 			[ -f $MM/libhakios.air.nm ] && cp $MM/libhakios.air.nm obj/libhakios.air.dylib.nm
+			# (12-06, R-9 S1) CoreAnimation's own Metal renderer offscreen on this device, from a root shell:
+			# +[CARenderer rendererWithMTLTexture:options:] into an IOSurface, read back, pixels checked
+			# (src/ca_metal_probe.m; it dlopens libhakios.metal.dylib itself; backboardd untouched)
+			$DYN -fobjc-arc -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics \
+				-framework IOSurface -framework ImageIO -framework IOKit -o obj/ca_metal_probe src/ca_metal_probe.m
 		fi
 	fi
 	if [ -n "$COMPILE_ONLY" ]; then
@@ -566,6 +571,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	if [ "${METAL:-}" = 1 ] && [ -f obj/libhakios.metal.dylib ]; then
 		cp obj/libhakios.air.dylib obj/libhakios.metal.dylib root/lib/
 		cp obj/air_metal_test root/bin/
+		if [ -f obj/ca_metal_probe ]; then cp obj/ca_metal_probe root/bin/; fi
 	fi
 	# a program is not started with a library that is not there: it would not start at all
 	echo "$INJECT" | while read -r library names; do
