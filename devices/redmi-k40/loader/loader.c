@@ -5788,6 +5788,33 @@ fb_command(char *cmd)
 			if (sent == staged_len) {
 				fb_reply("OKAY", "");
 			}
+		} else if (starts_with(cmd, "oem peek ")) {
+			/*
+			 * (2026-12-06, work/notes/untethered-1206.md: does the kernel's IMEM restart cookie -- `reboot oem-NN` writes
+			 * 0x6f656dNN at 0x146bf65c -- survive XBL and ABL?) "oem peek ADDR" (hex): the 32-bit word there and the 7
+			 * after it, read only, and only inside the system IMEM (0x14680000-0x146c0000): anywhere else nothing is read
+			 * (a read of an address the secure world keeps would hang the phone).
+			 */
+			uint64_t addr = parse_number(cmd + 9, 16) & ~3ULL;
+
+			if (addr < 0x14680000ULL || addr + 32 > 0x146c0000ULL) {
+				fb_reply("FAIL", "only inside the system IMEM (14680000..146c0000)");
+			} else {
+				const volatile uint32_t *w = (const volatile uint32_t *)(uintptr_t)addr;
+
+				for (int half = 0; half < 2; half++) {          /* (two lines: fb_text holds 64 characters) */
+					struct fb_text t = { { 0 }, 0 };
+
+					ft_hex(&t, addr + 16 * (uint64_t)half);
+					ft_str(&t, ":");
+					for (int i = 0; i < 4; i++) {
+						ft_str(&t, " ");
+						ft_hex(&t, w[4 * half + i]);
+					}
+					fb_reply("INFO", t.s);
+				}
+				fb_reply("OKAY", "");
+			}
 		} else if (starts_with(cmd, "oem verify")) {
 			/*
 			 * The CRC-32 (zlib's) of the last download, in an INFO line for the host to compare with its file's: the
