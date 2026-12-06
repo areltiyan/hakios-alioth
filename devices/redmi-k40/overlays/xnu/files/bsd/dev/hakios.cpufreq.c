@@ -1085,6 +1085,9 @@ hakios_screen_power(bool on)
 	int error = 0;
 
 	hakios_screen_off = !on;
+	if (on) {
+		wakeup((event_t)&hakios_screen_off);    /* (12-06: touch_dark_stop -- a touch poll asleep for the dark) */
+	}
 	PE_parse_boot_argn("screen_power", &enabled, sizeof(enabled));
 	if (!enabled || on == !was_off) {
 		return;

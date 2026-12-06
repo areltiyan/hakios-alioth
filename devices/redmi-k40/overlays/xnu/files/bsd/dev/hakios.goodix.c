@@ -29,6 +29,7 @@
  * own device tree.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -68,6 +69,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern volatile bool hakios_screen_off;         /* hakios.cpufreq.c: the display is off */
+extern volatile uint32_t hakios_touch_dark_idle; /* hakios.input.c: iOS wants no touch now (touch_dark_stop) */
 extern void thread_set_thread_name(thread_t thread, const char *name);
 #define TOUCH_DARK_US           50000           /* the line looked at this often with the display off */
 
@@ -1950,8 +1952,16 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	uint32_t poll_us = 8000, latency = 0, reads = 0, stat_seconds = 60;
 	uint64_t before = 0, reading = 0;
 
+	uint32_t touch_dark_stop = 0;           /* (12-06, below the loop's end) */
+
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
+	if (PE_parse_boot_argn("touch_dark_stop", &touch_dark_stop, sizeof(touch_dark_stop)) && touch_dark_stop == 1) {
+		printf("%s: touch_dark_stop=1: no look at the screen while the display is off and iOS wants no touch\n",
+		    chip_name());
+	} else {
+		touch_dark_stop = 0;
+	}
 	/* touch_stat=N: the summary below every N seconds, 60 by default (short, to see a touch quickly) */
 	if (PE_parse_boot_argn("touch_stat", &stat_seconds, sizeof(stat_seconds)) && stat_seconds < 1) {
 		stat_seconds = 1;
@@ -2054,6 +2064,21 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 		 * With the display off (hakios_screen_off) a look every TOUCH_DARK_US: a finger then is not drawn after, the
 		 * line's falling edge stays latched until the next look, and 125 wakeups a second were for nothing.
 		 */
+		/*
+		 * (2026-12-06, notes/wake-sources-1206.md) Boot-arg touch_dark_stop=1: with the display off AND iOS wanting no
+		 * touch at all (backboardd's TouchDetectionMode 0xff -- Tap to Wake off; libhakios writes it to
+		 * kern.hakios.touch_dark_idle), no look at the screen until the display is on again (hakios_screen_power()
+		 * wakes this; a 5 s look all the same). Tap to Wake on (0xfe) or any other mode: every TOUCH_DARK_US as above.
+		 */
+		if (touch_dark_stop && hakios_screen_off && hakios_touch_dark_idle) {
+			(void)assert_wait_timeout((event_t)&hakios_screen_off, THREAD_UNINT, 5000, NSEC_PER_MSEC);
+			if (hakios_screen_off && hakios_touch_dark_idle) {
+				(void)thread_block(THREAD_CONTINUE_NULL);
+			} else {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			}
+			continue;
+		}
 		sleep_us(hakios_screen_off ? MAX(poll_us, TOUCH_DARK_US) : poll_us);
 	}
 }

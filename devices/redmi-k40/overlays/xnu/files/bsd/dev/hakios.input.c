@@ -590,6 +590,15 @@ leave_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int
 SYSCTL_PROC(_kern_hakios, OID_AUTO, leave, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, leave_sysctl, "I",
     "1: the run ends, back to the loader (as five fingers held)");
 
+/*
+ * (2026-12-06) What backboardd last asked of the touch screen, as libhakios sees it: 1 while its TouchDetectionMode is
+ * 0xff (no touch wanted at all -- the display off with Tap to Wake off). Only touch_dark_stop=1 acts on it
+ * (hakios.goodix.c: no look at the screen until the display is on again).
+ */
+volatile uint32_t hakios_touch_dark_idle;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, touch_dark_idle, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    (uint32_t *)(uintptr_t)&hakios_touch_dark_idle, 0, "1: iOS wants no touch now (TouchDetectionMode 0xff)");
+
 static void
 hakios_screen_init(void)
 {
