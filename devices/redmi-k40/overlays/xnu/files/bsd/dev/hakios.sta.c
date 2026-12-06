@@ -203,7 +203,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			lck_mtx_unlock(&sta_lock);
 		} else if (leave) {
 			/*
-			 * (2026-12-06, the school run 144841) A leave with no network joined told wifid "link down" all the same,
+			 * (2026-12-06, an 802.1X test run, 144841; the fix verified in run 150659) A leave with no network joined told wifid "link down" all the same,
 			 * and wifid sends one or two leaves before EVERY join (Apple80211DisassociateExt, reason 8). After "Forget
 			 * This Network" nothing is joined: the two link-downs reached wifid 10 ms into the next join of the
 			 * 802.1X network, which took them for that join's link lost and gave up (-3905) before the join ever
