@@ -1139,6 +1139,13 @@ static uint32_t focaltech_report_ctrl = FOCALTECH_READ_CTRL;   /* boot-arg touch
  */
 static int focaltech_crc0 = -1;         /* (-1: the boot-arg not looked at yet) */
 
+/*
+ * (12-06) touch_crc0=2: also the two kinds the reporter still saw refused -- a frame one byte late (the report after
+ * one more 01, only the CRC's first byte in the frame, and it 00), and a report whose tail after the 0xff run has
+ * turned into 01 (the bus's idle answer) -- each only if the report is whole as above otherwise.
+ */
+static bool focaltech_tail_01;          /* (touch_crc0=2: 0xff... then 01... to the end is a whole tail) */
+
 static bool
 focaltech_report_whole(const uint8_t *report, uint32_t length)
 {
@@ -1164,7 +1171,16 @@ focaltech_report_whole(const uint8_t *report, uint32_t length)
 	if (slots == 0 || slots < count) {
 		return false;
 	}
+	bool idle = false;                      /* (touch_crc0=2: inside the 01 run) */
+
 	for (uint32_t i = 2 + 6 * slots; i < FOCALTECH_TOUCH_REPORT_LEN; i++) {
+		if (focaltech_tail_01 && i > 2 + 6 * slots && (report[i] == 0x01 || idle)) {
+			if (report[i] != 0x01) {
+				return false;
+			}
+			idle = true;
+			continue;
+		}
 		if (report[i] != 0xff) {
 			return false;
 		}
@@ -1214,13 +1230,32 @@ focaltech_read(uint8_t address, uint8_t *data, uint32_t length)
 			if (focaltech_crc0 < 0) {
 				uint32_t on = 0;
 
-				focaltech_crc0 = PE_parse_boot_argn("touch_crc0", &on, sizeof(on)) && on == 1;
+				focaltech_crc0 = PE_parse_boot_argn("touch_crc0", &on, sizeof(on)) && (on == 1 || on == 2) ? (int)on : 0;
+				focaltech_tail_01 = focaltech_crc0 == 2;
 				if (focaltech_crc0) {
-					printf("focaltech: touch_crc0=1: a whole touch report with 00 00 for its CRC is taken (issue #4)\n");
+					printf("focaltech: touch_crc0=%d: a whole touch report with 00 00 for its CRC is taken%s (issue #4)\n",
+					    focaltech_crc0, focaltech_crc0 == 2 ? ", one byte late or with a 01 tail too" : "");
 				}
 			}
-			bool no_crc = focaltech_crc0 && report && received == 0 && expected != 0 &&
+			/* (touch_crc0=2: a tail turned into 01 has its CRC bytes 01 01 too) */
+			bool no_crc = focaltech_crc0 && report && expected != 0 &&
+			    (received == 0 || (focaltech_crc0 == 2 && received == 0x0101)) &&
 			    focaltech_report_whole(focaltech_rx + data_offset, length);
+			uint32_t taken_at = data_offset;
+
+			/* (touch_crc0=2) one byte late: an extra 01 in front, the CRC's first byte the frame's last, and it 00 */
+			if (!no_crc && focaltech_crc0 == 2 && report && expected != received &&
+			    focaltech_rx[data_offset] == 0x01 && focaltech_rx[data_offset + 1 + length] == 0x00 &&
+			    focaltech_report_whole(focaltech_rx + data_offset + 1, length)) {
+				static bool late_said;
+
+				no_crc = true;
+				taken_at = data_offset + 1;
+				if (!late_said) {
+					late_said = true;
+					printf("focaltech: a whole touch report one byte late: taken (touch_crc0=2, issue #4)\n");
+				}
+			}
 
 			if (no_crc) {
 				static bool said;
@@ -1231,7 +1266,7 @@ focaltech_read(uint8_t address, uint8_t *data, uint32_t length)
 				}
 			}
 			if (expected == received || no_crc) {
-				memcpy(data, focaltech_rx + data_offset, length);
+				memcpy(data, focaltech_rx + (expected == received ? data_offset : taken_at), length);
 				sleep_us(150);		/* minimum CS-high time in the vendor driver */
 				return true;
 			}
