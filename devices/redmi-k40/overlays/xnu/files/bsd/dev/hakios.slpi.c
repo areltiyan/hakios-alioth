@@ -4592,6 +4592,69 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, gyro, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gyro_lease, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &streams[2], 0,
     stream_lease_sysctl, "I", "write anything to want the gyroscope for 3 s more");
 
+/*
+ * (2026-12-06) Boot-arg prox=1: the proximity, the infrared part of the TCS3701 beside its light (SEE's "proximity",
+ * suid amsTCS3701PROX__ in the SLPI image; whether the DSP publishes it on this phone is not known -- Android uses an
+ * ultrasound one instead, and the HAL's sensors_list.txt has no "proximity": work/notes/proximity-1206.md). Named at
+ * step 13 in a slot of its own, switched on only while it is leased -- kern.hakios.prox_lease, which backboardd
+ * (src/inject.c) writes while iOS asks for proximity: 1 wants it 3 s more, 0 lets it go at once -- so the infrared
+ * LED is off while iOS asks for none. On change (msg 514; at 5 Hz, msg 513, where that is refused), off by msg 10 as
+ * the streams. Its events: msg 769, sns_proximity_event { proximity_event_type = 1: 0 far, 1 near; raw_adc = 2;
+ * status = 3 } (msg 1031, the same from a streaming one); near/far is the DSP's own (its registry's thresholds, 700
+ * and 680, were never calibrated on this phone: raw_adc is there to judge them). kern.hakios.prox: struct hakios_prox.
+ */
+#define SEE_MSG_PROX_EVENT      769
+#define SEE_MSG_PROX_RECURRENT  1031
+#define PROX_HZ                 5u
+#define PROX_TCS3701_LOW        0x3733534354736d61ull   /* "amsTCS3701PROX__" as the SUID's two halves */
+#define PROX_TCS3701_HIGH       0x5f5f584f52503130ull
+
+struct hakios_prox {
+	uint32_t sequence;              /* readings so far */
+	int32_t near;                   /* -1 none since it was switched on, 0 far, 1 near */
+	uint32_t raw_adc;               /* the sensor's count */
+	int32_t status;                 /* sns_std_sensor_sample_status: 0 unreliable, 1 low, 2 medium, 3 high; -1 none */
+	uint32_t on;                    /* the sensor is switched on */
+	uint64_t timestamp;             /* the DSP's, in its ticks */
+};
+
+static struct {
+	uint64_t suid[2];
+	volatile bool named;
+	volatile bool taking;           /* its events are taken: from just before the request that switches it on */
+	uint32_t msg;                   /* what switched it on, 514 or 513; 0 before the first time */
+	uint32_t failed, shown, switches;
+	volatile uint64_t lease_until;  /* now_us() */
+	struct hakios_prox data;
+} prox = { .data = { .near = -1, .status = -1 } };
+
+static int
+prox_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	struct hakios_prox copy = prox.data;
+
+	return SYSCTL_OUT(req, &copy, sizeof(copy));
+}
+
+static int
+prox_lease_sysctl(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int was = prox.lease_until > now_us(), value = was, error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		prox.lease_until = value != 0 ? now_us() + STREAM_LEASE_US : 0;
+		if ((value != 0) != (was != 0)) {
+			thread_wakeup((event_t)&prox.lease_until);     /* (see_control() at once, not at its next look) */
+		}
+	}
+	return error;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, prox, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, prox_sysctl,
+    "S,hakios_prox", "the proximity from the sensor DSP, near or far (struct hakios_prox; prox=1)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, prox_lease, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    prox_lease_sysctl, "I", "write 1 to want the proximity for 3 s more, 0 to let it go; reads 1 while it is wanted");
+
 static struct {
 	uint32_t node, port;            /* the service's */
 	uint16_t transaction;
@@ -4817,6 +4880,7 @@ see_event(const uint8_t *data, uint32_t length)
 		uint32_t msg_id = 0, eat = 0;
 		const uint8_t *payload = NULL;
 		uint32_t payload_length = 0;
+		uint64_t timestamp = 0;
 
 		if (f.number == 1 && f.wire == 2) {
 			uint32_t sat = 0;
@@ -4836,6 +4900,8 @@ see_event(const uint8_t *data, uint32_t length)
 		while (pb_next(f.data, f.length, &eat, &e)) {
 			if (e.number == 1 && e.wire == 5) {
 				msg_id = (uint32_t)e.value;
+			} else if (e.number == 2 && e.wire == 1) {
+				timestamp = e.value;
 			} else if (e.number == 3 && e.wire == 2) {
 				payload = e.data;
 				payload_length = e.length;
@@ -4844,13 +4910,14 @@ see_event(const uint8_t *data, uint32_t length)
 		see.reports++;
 		if (msg_id == SEE_MSG_SUID_EVENT && payload != NULL) {
 			uint32_t pat = 0;
-			bool orient = false;
+			bool orient = false, proximity = false;
 			int stream = -1;
 
 			/* (the data type first, wherever it is in the buffer: the SUIDs are filed under it) */
 			while (pb_next(payload, payload_length, &pat, &g)) {
 				if (g.number == 1 && g.wire == 2) {
 					orient = g.length == 13 && memcmp(g.data, "device_orient", 13) == 0;
+					proximity = g.length == 9 && memcmp(g.data, "proximity", 9) == 0;
 					stream = -1;
 					for (unsigned k = 0; k < STREAMS && stream < 0; k++) {
 						for (unsigned t = 0; t < 2 && streams[k].types[t] != NULL; t++) {
@@ -4885,6 +4952,14 @@ see_event(const uint8_t *data, uint32_t length)
 					see.orient_suid[1] = high;
 					__asm__ volatile ("dmb ish" ::: "memory");
 					see.orient_named = true;
+				} else if (proximity) {
+					/* (2026-12-06, prox=1) a slot of its own, never the light's: the first one named */
+					if (!prox.named) {
+						prox.suid[0] = low;
+						prox.suid[1] = high;
+						__asm__ volatile ("dmb ish" ::: "memory");
+						prox.named = true;
+					}
 				} else if (stream >= 0 && !streams[stream].named) {
 					streams[stream].suid[0] = low;
 					streams[stream].suid[1] = high;
@@ -4910,6 +4985,31 @@ see_event(const uint8_t *data, uint32_t length)
 			see_orient_events++;
 			if (see_orient_events <= 40) {
 				printf("slpi: see: THE ORIENTATION: state %lld, so UIDeviceOrientation %d\n", state, see_orientation);
+			}
+		} else if ((msg_id == SEE_MSG_PROX_EVENT || msg_id == SEE_MSG_PROX_RECURRENT) && payload != NULL && prox.named &&
+		    prox.taking && from_low == prox.suid[0] && from_high == prox.suid[1]) {
+			/* (2026-12-06, prox=1) sns_proximity_event: a field left out is its default (far, 0, unreliable) */
+			uint32_t pat = 0, raw = 0;
+			int32_t near = 0, status = 0;
+
+			while (pb_next(payload, payload_length, &pat, &g)) {
+				if (g.number == 1 && g.wire == 0) {
+					near = g.value == 1;
+				} else if (g.number == 2 && g.wire == 0) {
+					raw = (uint32_t)g.value;
+				} else if (g.number == 3 && g.wire == 0) {
+					status = (int32_t)g.value;
+				}
+			}
+			prox.data.near = near;
+			prox.data.raw_adc = raw;
+			prox.data.status = status;
+			prox.data.timestamp = timestamp;
+			__asm__ volatile ("dmb ish" ::: "memory");
+			prox.data.sequence++;
+			if (prox.shown++ < 20) {
+				tell("slpi: see: THE PROXIMITY: %s, raw %u, status %d (msg %u, reading %u)\n", near ? "NEAR" : "far", raw, status,
+				    msg_id, prox.data.sequence);
 			}
 		} else if (msg_id == SEE_MSG_SENSOR_EVENT && payload != NULL && see_stream_of(from_low, from_high) != NULL) {
 			/* sns_std_sensor_event { repeated float data = 1 (packed or not); status = 2 } */
@@ -5095,6 +5195,39 @@ see_orient_on(void)
 	    see_orientation, see_orient_events);
 }
 
+/*
+ * (2026-12-06) prox=1: the proximity named -- every SUID SEE has for "proximity" is said, the first is taken -- and
+ * not switched on (see_prox_control() does that while it is leased). Its line answers whether this phone's DSP has
+ * one at all.
+ */
+static void
+see_prox_lookup(void)
+{
+	uint8_t lookup[64];
+	struct pb q = { lookup, 0, sizeof(lookup), false };
+	int error;
+
+	pb_bytes(&q, 1, "proximity", 9);
+	pb_bool(&q, 2, false);          /* default_only: every one there is */
+	pb_bool(&q, 3, true);           /* register_updates */
+	error = see_request(SEE_SUID_LOOKUP, SEE_SUID_LOOKUP, SEE_MSG_SUID_REQUEST, lookup, q.at);
+	if (error != 0 || !see_wait_answer()) {
+		tell("slpi: %u: the lookup for \"proximity\" NOT TAKEN (%d, result %u, error %u): no proximity\n", step, error,
+		    see.result, see.error);
+		return;
+	}
+	for (unsigned ms = 0; ms < 10000 && !prox.named; ms++) {
+		sleep_ms(1);
+	}
+	if (!prox.named) {
+		tell("slpi: %u: NO PROXIMITY in SEE: none named in 10 s (prox=1)\n", step);
+		return;
+	}
+	tell("slpi: %u: the proximity %016llx%016llx is named (%s); on while kern.hakios.prox_lease is written\n", step,
+	    prox.suid[1], prox.suid[0], prox.suid[0] == PROX_TCS3701_LOW && prox.suid[1] == PROX_TCS3701_HIGH ?
+	    "the TCS3701's" : "NOT the TCS3701's amsTCS3701PROX__, which was expected");
+}
+
 /* A whole number as a float's bits (1 .. 2^24), without the FPU: 2^exponent times 1.fraction. */
 static uint32_t
 float_bits(uint32_t n)
@@ -5142,6 +5275,76 @@ see_streams_lookup(void)
 }
 
 /*
+ * (2026-12-06, prox=1) The proximity switched as its lease says: on change (msg 514) -- at PROX_HZ (msg 513) where
+ * that is refused, from then on --, off by msg 10. Its readings are taken from just before it is switched on to just
+ * before it is switched off, and "near" is -1 between (a reading from before is not said as now). Three failures to
+ * switch it on in a row: left off for the rest of the run.
+ */
+static void
+see_prox_control(void)
+{
+	bool want = now_us() < prox.lease_until, done;
+	int error;
+
+	if (want == (prox.data.on != 0) || (want && prox.failed >= 3)) {
+		return;
+	}
+	if (!want) {
+		prox.taking = false;
+		error = see_request(prox.suid[0], prox.suid[1], SEE_MSG_DISABLE, NULL, 0);
+		done = error == 0 && see_wait_answer();
+		if (done) {
+			prox.data.near = -1;
+			prox.data.on = 0;
+		}
+		if (prox.switches++ < 40 || !done) {
+			tell("slpi: the proximity %s (%d, result %u, error %u)\n", done ? "off" : "NOT SWITCHED OFF", error, see.result,
+			    see.error);
+		}
+		if (!done) {
+			sleep_ms(2000);
+		}
+		return;
+	}
+	prox.data.near = -1;
+	prox.taking = true;
+	done = false;
+	error = 0;
+	if (prox.msg != SEE_MSG_STREAM) {
+		error = see_request(prox.suid[0], prox.suid[1], SEE_MSG_ON_CHANGE, NULL, 0);
+		done = error == 0 && see_wait_answer();
+		if (done) {
+			prox.msg = SEE_MSG_ON_CHANGE;
+		} else if (prox.msg == 0) {
+			tell("slpi: the proximity on change (msg 514) REFUSED (%d, result %u, error %u): at %u Hz (msg 513)\n", error,
+			    see.result, see.error, PROX_HZ);
+			prox.msg = SEE_MSG_STREAM;
+		}
+	}
+	if (!done && prox.msg == SEE_MSG_STREAM) {
+		uint8_t rate[5] = { 0x0d };     /* sns_std_sensor_config { float sample_rate = 1 } */
+		uint32_t bits = float_bits(PROX_HZ);
+
+		memcpy(rate + 1, &bits, 4);
+		error = see_request(prox.suid[0], prox.suid[1], SEE_MSG_STREAM, rate, sizeof(rate));
+		done = error == 0 && see_wait_answer();
+	}
+	if (done) {
+		prox.data.on = 1;
+		prox.failed = 0;
+		if (prox.switches++ < 40) {
+			tell("slpi: the proximity on (msg %u)\n", prox.msg);
+		}
+		return;
+	}
+	prox.taking = false;
+	prox.failed++;
+	tell("slpi: the proximity NOT SWITCHED ON (%d, result %u, error %u)%s\n", error, see.result, see.error, prox.failed >= 3 ?
+	    ": the third time, left off from now on" : "");
+	sleep_ms(2000);
+}
+
+/*
  * After the steps, while the DSP stays on (this thread, which made the requests of the steps: the link's thread
  * takes the answers): the rotation vector switched on while it is leased, off when it is not, checked five
  * times a second.
@@ -5172,6 +5375,20 @@ see_control(void)
 					sleep_ms(2000);
 				}
 			}
+		}
+		if (prox.named) {
+			see_prox_control();
+			/*
+			 * (2026-12-06) armed first, then looked at: a lease begun or ended since -- a tap with the display off
+			 * waits for a reading (src/inject.c) -- ends the wait at once
+			 */
+			assert_wait_timeout((event_t)&prox.lease_until, THREAD_UNINT, 200, NSEC_PER_MSEC);
+			if ((now_us() < prox.lease_until) != (prox.data.on != 0) && !(prox.failed >= 3 && prox.data.on == 0)) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+			continue;
 		}
 		sleep_ms(200);
 	}
@@ -5265,6 +5482,9 @@ step_see(void)
 	printf("slpi: %u: the light sensor is on: %d readings in the first 3 s%s\n", step, see_events, see_events ? "" :
 	    " (an on-change sensor says nothing while the light stays the same)");
 	see_orient_on();
+	if (option("prox")) {
+		see_prox_lookup();      /* (2026-12-06, boot-arg prox=1: off by default) */
+	}
 	see_streams_lookup();
 	return true;
 }

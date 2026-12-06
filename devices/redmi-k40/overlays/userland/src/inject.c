@@ -1354,6 +1354,240 @@ static const struct virtual_service_callbacks als_callbacks = {
 };
 
 /*
+ * (2026-12-06) Boot-arg prox=1 (off by default): the proximity -- the kernel's kern.hakios.prox, bsd/dev/hakios.slpi.c:
+ * the TCS3701's infrared part, through the sensor DSP (work/notes/proximity-1206.md). backboardd takes a discrete
+ * proximity service of Apple's vendor page, usage 8, whose Placement is 1 ("ignoring discrete prox service ... not
+ * top placement" otherwise) and that has no NeedsHostState. It sets DetectionMode on it -- 0 off, 1 passive,
+ * 2 active, 3 pocket (also sent 60 ms after a mode that wants the mask now), 4 monitoring, 5 passive pocket -- and
+ * reads the detection mask of its IOHIDEventTypeProximity events (14): 0x40 Receiver in its active modes, 0x400
+ * ReceiverCrudeMonitoring in the others. So near is said as both, 0x440, and far as 0. While a mode other than off
+ * holds, the kernel's sensor is leased (kern.hakios.prox_lease = 1 every second, 0 when it goes off) and read ten
+ * times a second, and an event goes out on every change and on every mode set; 3 says the mask at once and keeps
+ * whatever lease runs (3 s of one where none does). Off: one far event, so that no "near" is left behind.
+ */
+extern IOHIDEventRef IOHIDEventCreateProximtyEvent(CFAllocatorRef allocator, uint64_t time, uint32_t detection_mask,
+    uint32_t options);                  /* (Apple's spelling) */
+#define HID_USAGE_PROXIMITY             0x08
+#define HID_EVENT_PROXIMITY             14
+#define PROX_MASK_NEAR                  0x440   /* Receiver | ReceiverCrudeMonitoring */
+#define PROX_MODE_POCKET                3
+
+struct hakios_prox {                    /* as bsd/dev/hakios.slpi.c makes it */
+	uint32_t sequence;              /* readings so far */
+	int32_t near;                   /* -1 none since it was switched on, 0 far, 1 near */
+	uint32_t raw_adc;
+	int32_t status;                 /* 0 unreliable .. 3 high; -1 none */
+	uint32_t on;                    /* the sensor is switched on */
+	uint64_t timestamp;
+};
+
+static bool prox_wanted;                /* prox=1, and the kernel has kern.hakios.prox */
+static IOHIDServiceClientRef prox_service;
+static volatile int prox_mode;          /* backboardd's last DetectionMode other than 3 */
+static volatile int prox_near = -1;     /* what was last said: 1 near, else far */
+static volatile bool prox_asked;        /* a mode was set: say the mask at once */
+static volatile uint64_t prox_once_until;       /* (CLOCK_UPTIME_RAW ns) a 3 with nothing leased: read until then */
+static dispatch_semaphore_t prox_kick;  /* the thread looks again at once */
+
+static bool
+prox_read(struct hakios_prox *p)
+{
+	size_t size = sizeof(*p);
+
+	return sysctlbyname("kern.hakios.prox", p, &size, NULL, 0) == 0 && size == sizeof(*p);
+}
+
+static void
+prox_lease(int value)
+{
+	(void)sysctlbyname("kern.hakios.prox_lease", NULL, NULL, &value, sizeof(value));
+}
+
+static IOHIDEventRef
+prox_event(bool near)
+{
+	IOHIDEventRef event = IOHIDEventCreateProximtyEvent(NULL, mach_absolute_time(), near ? PROX_MASK_NEAR : 0, 0);
+
+	if (event != NULL) {
+		IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
+	}
+	return event;
+}
+
+static void
+prox_send(bool near)
+{
+	IOHIDEventRef event = prox_service != NULL ? prox_event(near) : NULL;
+
+	if (event != NULL) {
+		IOHIDVirtualServiceClientDispatchEvent(prox_service, event);
+		CFRelease(event);
+	}
+}
+
+static IOHIDEventRef
+prox_copy_event(__unused void *target, __unused void *refcon, __unused IOHIDServiceClientRef service, uint32_t type,
+    __unused IOHIDEventRef matching, __unused uint32_t options)
+{
+	return type == HID_EVENT_PROXIMITY ? prox_event(prox_near == 1) : NULL;
+}
+
+static Boolean
+prox_set_property(void *target, void *refcon, IOHIDServiceClientRef service, CFStringRef key, CFTypeRef value)
+{
+	static const char *const names[] = { "off", "passive", "active", "pocket", "monitoring", "passive pocket" };
+	static unsigned said;
+
+	if (key != NULL && value != NULL && CFEqual(key, CFSTR("DetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
+		int mode = 0;
+
+		CFNumberGetValue(value, kCFNumberIntType, &mode);
+		if (mode != PROX_MODE_POCKET) {
+			prox_mode = mode;
+		} else if (prox_mode == 0) {
+			prox_once_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 3000000000ull;
+		}
+		prox_asked = true;
+		if (prox_kick != NULL) {
+			dispatch_semaphore_signal(prox_kick);
+		}
+		if (said++ < 60) {
+			say("hakios: prox: detection mode %d (%s)\n", mode, mode >= 0 && mode <= 5 ? names[mode] : "?");
+		}
+	} else if (key != NULL && (CFEqual(key, CFSTR("ScreenUnlocked")) || CFEqual(key, CFSTR("ReceiverProximityReset")) ||
+	    CFEqual(key, CFSTR("EnableDebugMode")))) {
+		char name[40] = "?";
+
+		/* (nothing to do for these yet: ReceiverProximityReset could take a new baseline one day) */
+		CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
+		if (said++ < 60) {
+			say("hakios: prox: \"%s\" set (nothing done)\n", name);
+		}
+	}
+	return service_set_property(target, refcon, service, key, value);
+}
+
+static const struct virtual_service_callbacks prox_callbacks = {
+	.version = 2, .notification = service_notification, .setProperty = prox_set_property,
+	.copyProperty = service_copy_property, .copyEvent = prox_copy_event,
+};
+
+static IOHIDServiceClientRef make_service_full(IOHIDEventSystemClientRef client, const char *product, int page, int usage,
+    bool display, const struct virtual_service_callbacks *callbacks, const char *transport, CFDictionaryRef extra);
+
+/*
+ * The service made (Placement 1, the top: backboardd takes no other), then the kernel's proximity looked at ten times
+ * a second while a mode wants it; an event when it changes.
+ */
+static void *
+prox_thread(void *arg)
+{
+	CFMutableDictionaryRef extra = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	CFNumberRef top = number(1);
+	uint64_t leased_at = 0;         /* (ns) when the lease was last written */
+	bool leasing = false;
+	unsigned sent = 0, unread = 0;
+
+	pthread_setname_np("redwood prox");
+	CFDictionarySetValue(extra, CFSTR("Placement"), top);
+	prox_service = make_service_full((IOHIDEventSystemClientRef)arg, "HakiOS proximity", HID_PAGE_APPLE_VENDOR,
+	    HID_USAGE_PROXIMITY, false, &prox_callbacks, NULL, extra);
+	CFRelease(top);
+	CFRelease(extra);
+	say("hakios: input: proximity service %p (prox=1)\n", (void *)prox_service);
+	if (prox_service == NULL) {
+		return NULL;
+	}
+	for (;;) {
+		uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		bool asked = __atomic_exchange_n(&prox_asked, false, __ATOMIC_ACQ_REL);
+		bool want = prox_mode != 0 || now < prox_once_until;
+
+		if (want) {
+			struct hakios_prox p;
+			int near;
+
+			if (!leasing || now - leased_at >= 1000000000ull) {
+				prox_lease(1);
+				leased_at = now;
+			}
+			if (!leasing) {
+				unread = 0;
+			}
+			leasing = true;
+			if (!prox_read(&p)) {
+				say("hakios: prox: no kern.hakios.prox any more: the proximity is not looked at\n");
+				return NULL;
+			}
+			/* (none yet -- just switched on, or SEE has no proximity: far) */
+			near = p.on && p.near == 1 ? 1 : 0;
+			if (!p.on || p.near < 0) {
+				if (++unread == 30) {
+					say("hakios: prox: leased 3 s and no reading yet (on %u): the kernel's log says why\n", p.on);
+				}
+			}
+			if (asked || near != prox_near) {
+				prox_near = near;
+				prox_send(near == 1);
+				if (sent++ < 40) {
+					say("hakios: prox: %s (mode %d; raw %u, status %d, reading %u)\n", near ? "NEAR" : "far", prox_mode,
+					    p.raw_adc, p.status, p.sequence);
+				}
+			}
+		} else {
+			if (leasing) {
+				prox_lease(0);
+				leasing = false;
+			}
+			if (asked || prox_near == 1) {
+				prox_near = 0;
+				prox_send(false);
+			}
+		}
+		(void)dispatch_semaphore_wait(prox_kick, want ? dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC) :
+		    DISPATCH_TIME_FOREVER);
+	}
+}
+
+/*
+ * (2026-12-06, prox=1) For a tap with the display off: the sensor leased for 3 s when the finger lands (where the
+ * thread above does not hold it already), and when it lifts, whether something is near -- the kernel's reading,
+ * waited for up to 150 ms where the sensor has only just been switched on. No reading by then: not near (the tap
+ * wakes, as it did before).
+ */
+static void
+prox_tap_lease(void)
+{
+	struct hakios_prox p;
+
+	if (!prox_read(&p) || !p.on) {
+		prox_lease(1);
+	}
+}
+
+static bool
+prox_tap_near(int *raw)
+{
+	struct hakios_prox p;
+
+	for (int waited = 0;; waited += 10) {
+		if (!prox_read(&p)) {
+			return false;
+		}
+		if (p.on && p.near >= 0) {
+			*raw = (int)p.raw_adc;
+			return p.near == 1;
+		}
+		if (waited >= 150) {
+			say("hakios: prox: a tap with the display off and no reading in 150 ms (on %u): it wakes\n", p.on);
+			return false;
+		}
+		usleep(10000);
+	}
+}
+
+/*
  * A HID service of ours inside the event server: built in, with one usage.
  *
  * The event server is this very program, and it is still starting. A client that reaches it at
@@ -1375,19 +1609,28 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
 }
 
 static IOHIDServiceClientRef make_service_full(IOHIDEventSystemClientRef client, const char *product, int page, int usage,
-    bool display, const struct virtual_service_callbacks *callbacks, const char *transport);
+    bool display, const struct virtual_service_callbacks *callbacks, const char *transport, CFDictionaryRef extra);
 
 static IOHIDServiceClientRef
 make_service_with(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
     const struct virtual_service_callbacks *callbacks)
 {
-	return make_service_full(client, product, page, usage, display, callbacks, NULL);
+	return make_service_full(client, product, page, usage, display, callbacks, NULL, NULL);
 }
 
-/* (transport NULL: built in, on "SPI"; else a device from outside, not built in -- bt_hid=1's keyboard and mouse) */
+static void
+property_add(const void *key, const void *value, void *properties)
+{
+	CFDictionarySetValue((CFMutableDictionaryRef)properties, key, value);
+}
+
+/*
+ * (transport NULL: built in, on "SPI"; else a device from outside, not built in -- bt_hid=1's keyboard and mouse)
+ * (extra: more properties of its own, or NULL -- 2026-12-06, the proximity's Placement)
+ */
 static IOHIDServiceClientRef
 make_service_full(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
-    const struct virtual_service_callbacks *callbacks, const char *transport)
+    const struct virtual_service_callbacks *callbacks, const char *transport, CFDictionaryRef extra)
 {
 	struct service *made = calloc(1, sizeof(*made));
 	IOHIDServiceClientRef service = NULL;
@@ -1446,6 +1689,9 @@ make_service_full(IOHIDEventSystemClientRef client, const char *product, int pag
 	CFDictionarySetValue(properties, CFSTR("ProductID"), zero);
 	if (display) {
 		CFDictionarySetValue(properties, CFSTR("DisplayIntegrated"), kCFBooleanTrue);
+	}
+	if (extra != NULL) {
+		CFDictionaryApplyFunction(extra, property_add, properties);
 	}
 	/* the dictionary stays: it is what service_copy_property() answers from */
 	made->properties = properties;
@@ -1924,7 +2170,7 @@ make:
 		*to = make_service_full(client, kind == BTHID_KEY ? (usb ? "USB keyboard" : "Bluetooth keyboard") :
 		    (usb ? "USB mouse" : "Bluetooth mouse"), HID_PAGE_GENERIC_DESKTOP, kind == BTHID_KEY ? HID_USAGE_KEYBOARD :
 		    HID_USAGE_MOUSE, false, usb && kind == BTHID_KEY ? &usb_keyboard_callbacks : &service_callbacks,
-		    usb ? "USB" : "Bluetooth Low Energy");
+		    usb ? "USB" : "Bluetooth Low Energy", NULL);
 		say("hakios: input: bt_hid=1: a %s %s service %p\n", usb ? "USB" : "Bluetooth", kind == BTHID_KEY ? "keyboard" : "mouse",
 		    (void *)*to);
 		if (*to == NULL || (t->finger & BTHID_KIND & ~BTHID_USB) == BTHID_PRESENCE) {
@@ -2049,6 +2295,16 @@ input_thread(__unused void *arg)
 			bt_hid = !boot_word(arguments, "bt_hid=0");
 			bt_pointer_probe = bt_hid && strstr(arguments, "bt_hid_test=1") != NULL;
 			pointer_ctx = !boot_word(arguments, "pointer_ctx=0");
+			/* (2026-12-06) the proximity: off unless prox=1 */
+			prox_wanted = boot_word(arguments, "prox=1");
+		}
+		if (prox_wanted) {
+			struct hakios_prox p;
+
+			prox_wanted = prox_read(&p);
+			if (!prox_wanted) {
+				say("hakios: input: prox=1, but the kernel has no kern.hakios.prox: no proximity service\n");
+			}
 		}
 		mach_timebase_info(&timebase);
 	}
@@ -2083,6 +2339,15 @@ input_thread(__unused void *arg)
 		light = make_service_with(client, "HakiOS ambient light", HID_PAGE_APPLE_VENDOR, HID_USAGE_AMBIENT_LIGHT, false,
 		    &als_callbacks);
 		if (light != NULL && pthread_create(&thread, NULL, light_thread, (void *)light) == 0) {
+			pthread_detach(thread);
+		}
+	}
+	if (screen != NULL && prox_wanted) {
+		/* (2026-12-06, prox=1) the proximity's service, made on its own thread: the touch screen does not wait for it */
+		pthread_t thread;
+
+		prox_kick = dispatch_semaphore_create(0);
+		if (pthread_create(&thread, NULL, prox_thread, (void *)client) == 0) {
 			pthread_detach(thread);
 		}
 	}
@@ -2122,14 +2387,23 @@ input_thread(__unused void *arg)
 			wake_down[f].x = t.x;
 			wake_down[f].y = t.y;
 			wake_down[f].tap = (touch_mode & 0xff) == TOUCH_MODE_WAKE;
+			if (wake_down[f].tap && prox_wanted) {
+				prox_tap_lease();       /* (2026-12-06, prox=1: a reading by the time it lifts) */
+			}
 		} else if (waking & (1u << (t.finger & 31))) {
 			uint32_t f = t.finger & 31;
 
 			if (t.type == HAKIOS_TOUCH_UP) {
-				waking &= ~(1u << f);
-				if (wake_down[f].tap && buttons != NULL && micros(t.time) - micros(wake_down[f].time) <= 300000 &&
+				bool tap = wake_down[f].tap && buttons != NULL && micros(t.time) - micros(wake_down[f].time) <= 300000 &&
 				    (t.x > wake_down[f].x ? t.x - wake_down[f].x : wake_down[f].x - t.x) < 65535 * 3 / 100 &&
-				    (t.y > wake_down[f].y ? t.y - wake_down[f].y : wake_down[f].y - t.y) < 65535 * 3 / 100) {
+				    (t.y > wake_down[f].y ? t.y - wake_down[f].y : wake_down[f].y - t.y) < 65535 * 3 / 100;
+				int raw = 0;
+
+				waking &= ~(1u << f);
+				if (tap && prox_wanted && prox_tap_near(&raw)) {
+					/* (2026-12-06, prox=1) something is near the screen -- a pocket, a face: the tap does not wake */
+					say("hakios: input: a tap with the display off, but something is near (proximity, raw %d): no wake\n", raw);
+				} else if (tap) {
 					struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN,
 					    .finger = HAKIOS_BUTTON_LOCK };
 
