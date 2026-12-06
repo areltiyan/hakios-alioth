@@ -2531,6 +2531,32 @@ lx_frames_in(void)
 	return (radio != NULL ? radio->received + radio->received_group : 0);
 }
 
+/*
+ * (2026-12-06, work/notes/wake-sources-1206.md section 5) The station's power save, on or off -- mac80211's
+ * BSS_CHANGED_PS with vif->cfg.ps, which ath11k turns into WMI sta power-save mode (the QCA6390 has supports_sta_ps).
+ * ath11k switches it off when the interface is made and nothing here ever turned it on, so every beacon reached the
+ * host. Called from the kernel's display path (alioth_dsi.c, boot-arg wifi_ps_dark=1) in a thread: on while the panel
+ * sleeps, off when it wakes. 0 done; -1 no joined network (nothing changed).
+ */
+int lx_station_ps(int on);
+
+int
+lx_station_ps(int on)
+{
+	struct lx_radio *radio = the_radio;
+
+	if (radio == NULL || radio->vif == NULL || !radio->joined) {
+		return (-1);
+	}
+	if (radio->vif->cfg.ps == (on != 0)) {
+		return (0);
+	}
+	radio->vif->cfg.ps = on != 0;
+	bss_changed(radio, BSS_CHANGED_PS);
+	lx_tell("lx: the station's power save %s (the panel %s)\n", on ? "ON" : "off", on ? "sleeps" : "is awake");
+	return (0);
+}
+
 /* What has passed since the network was joined. */
 void
 lx_station_say(void)

@@ -828,6 +828,45 @@ census_work(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	lck_mtx_unlock(panel_mtx);
 }
 
+/*
+ * (2026-12-06, work/notes/wake-sources-1206.md section 5) Boot-arg wifi_ps_dark=1: the Wi-Fi station's power save on
+ * while the panel sleeps, off when it wakes (the Wi-Fi layer's lx_station_ps: mac80211's BSS_CHANGED_PS for ath11k),
+ * from a thread call -- it takes the radio's lock and sends the firmware a command, not for the display's own path.
+ * Without a joined network nothing changes. 0 / absent: the power save stays off, as before.
+ */
+extern int lx_station_ps(int on) __attribute__((weak_import));
+static thread_call_t wifi_ps_call;
+static int wifi_ps_dark = -1;           /* (-1: not looked at yet) */
+
+static void
+wifi_ps_work(thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	int on = (int)(uintptr_t)p0;
+
+	if (lx_station_ps != NULL && lx_station_ps(on) != 0 && on) {
+		printf("alioth panel: wifi_ps_dark: no joined network: the power save left as it is\n");
+	}
+}
+
+static void
+wifi_ps_panel(bool asleep)
+{
+	if (wifi_ps_dark < 0) {
+		uint32_t on = 0;
+
+		wifi_ps_dark = PE_parse_boot_argn("wifi_ps_dark", &on, sizeof(on)) && on == 1;
+		if (wifi_ps_dark) {
+			wifi_ps_call = thread_call_allocate_with_options(wifi_ps_work, NULL, THREAD_CALL_PRIORITY_USER, 0);
+			wifi_ps_dark = wifi_ps_call != NULL && lx_station_ps != NULL;
+			printf("alioth panel: wifi_ps_dark=1: the Wi-Fi power save while the panel sleeps%s\n",
+			    wifi_ps_dark ? "" : ": NOT AVAILABLE (no Wi-Fi layer or no thread call)");
+		}
+	}
+	if (wifi_ps_dark) {
+		thread_call_enter1(wifi_ps_call, (thread_call_param_t)(uintptr_t)(asleep ? 1 : 0));
+	}
+}
+
 static void
 census_arm(void)                        /* (panel_mtx held: the panel just went to sleep) */
 {
@@ -884,6 +923,7 @@ alioth_panel_power(bool on)
 		if (panel_asleep) {
 			ar_sleep();             /* (disp_off_ar=1; before the census, which then shows its effect) */
 			census_arm();
+			wifi_ps_panel(true);    /* (wifi_ps_dark=1) */
 		}
 		lck_mtx_unlock(panel_mtx);
 		return rc;
@@ -891,6 +931,7 @@ alioth_panel_power(bool on)
 	if (census_call != NULL) {
 		thread_call_cancel(census_call);
 	}
+	wifi_ps_panel(false);                   /* (wifi_ps_dark=1: the power save off again) */
 	wake_started = mach_absolute_time();
 	rc = panel_wake_steps();
 	absolutetime_to_nanoseconds(mach_absolute_time() - wake_started, &wake_ns);
